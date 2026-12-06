@@ -136,13 +136,14 @@ class LLMConfig(BaseModel):
         """Check if API key is available from environment variable."""
         env_var = ENV_VAR_NAMES.get(self._provider_str())
         if env_var:
-            return bool(os.environ.get(env_var))
+            return bool(os.environ.get(env_var, "").strip())
         return False
 
     @property
     def has_any_api_key(self) -> bool:
         """Check if API key is available from config or environment."""
-        return bool(self.api_key) or self.has_env_api_key
+        ui_key = self.api_key.get_secret_value().strip() if self.api_key else ""
+        return bool(ui_key) or self.has_env_api_key
 
     def is_configured(self) -> bool:
         """Check if the LLM is properly configured."""

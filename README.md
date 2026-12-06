@@ -30,7 +30,7 @@ It can also edit an existing recipe in place. It lists each change in plain word
 
 ### An AI recipe review that you can track
 
-AI Review scores a saved recipe against its style with a fixed checklist, so scores stay consistent from one review to the next. Each review is saved with its score, so you can see how each change moved it.
+AI Review scores a saved recipe against its style with a fixed checklist, so scores stay consistent from one review to the next. Reviews run from the recipe page or by the assistant are saved with their score, so you can see how each change moved it.
 
 ### A fermentation that watches itself
 
@@ -50,14 +50,14 @@ sudo ./deploy/install.sh
 
 The script installs BrewSignal to `/opt/brewsignal` as a systemd service and builds the frontend. Open `http://<raspberry-pi-ip>:8080`.
 
-To use the assistant, open **System** → **AI Assistant** and add an API key (see [AI Brewing Assistant](#ai-brewing-assistant)).
+To use the assistant, open **System** → **AI Brewing Assistant** and add an API key (see [AI Brewing Assistant](#ai-brewing-assistant)).
 
 ### Requirements
 
 - Raspberry Pi 3B+ or newer
 - Python 3.11+
 - Raspberry Pi OS with a `pi` user (the install script runs the service as `pi`)
-- Node.js 20.19+ or 22.12+ to build the frontend. Install it first: Raspberry Pi OS Bookworm ships Node 18.
+- Node.js 22.12+ to build the frontend (Raspberry Pi OS Bookworm ships Node 18)
 - Bluetooth (built-in or USB) for Tilt and RAPT Pill
 
 ## Features
@@ -107,18 +107,14 @@ To use the assistant, open **System** → **AI Assistant** and add an API key (s
 
 ### Setup
 
-Open **System** → **AI Assistant**:
+Open **System** → **AI Brewing Assistant** and turn on **Enable AI Assistant**:
 
-1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models.
+1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. Recipe design and cloning need a model that can call tools; the small local models in the Ollama list cannot.
 2. **API Key** - stored in the database. `GET /api/config` returns it masked.
 3. **Model** - the OpenRouter list comes from its live catalogue.
 4. **Tavily API Key** (optional) - turns on web search for beer cloning.
 
 The assistant runs on Pydantic AI and talks to each provider through its OpenAI-compatible API. Prompt caching is on for Claude models through OpenRouter, which cuts the cost of long chats.
-
-LLM provider keys can also come from environment variables (`OPENAI_API_KEY`, `OPENROUTER_API_KEY` and so on). A key entered in the UI overrides the environment variable. The Tavily key and **Test Connection** need the key entered in the UI.
-
-For **Ollama** (local, no API key): install [Ollama](https://ollama.ai), pull one of the models in the Model list (for example `ollama pull llama3:8b`) and choose the Ollama provider. Small local models work for simple questions; recipe design and cloning need a capable hosted model.
 
 On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background jobs (chat titles) on Hailo-Ollama.
 
@@ -132,7 +128,7 @@ On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background
 | Your brewery | Hop inventory (stock updates need your approval), yeast inventory (read-only), equipment profiles |
 | Fermentation | Active batches, status, history and predictions, temperature control state, ambient conditions |
 | Tasting | Guided tasting sessions, tasting notes, batch reflections |
-| Memory | Saved brewing learnings, search of past chats; manage everything it remembers on the Memory page |
+| Memory | Saved brewing learnings, search of past chats; manage everything it remembers under **System** → **AI Brewing Assistant** → **Manage memory** |
 
 ### Safety
 
@@ -149,7 +145,7 @@ On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background
 | iSpindel | HTTP POST to `/api/ingest/ispindel` |
 | GravityMon | HTTP POST to `/api/ingest/gravitymon` (or `/api/ingest/ispindel`; the extended format is detected) |
 
-New devices appear under **Detected Devices** on the **Devices** page. Pair a device, then assign it to a batch, to save and chart its readings.
+New devices appear under **Detected Devices** under **System** → **Paired devices**. Pair a device, then assign it to a batch, to save and chart its readings.
 
 ## Batch Management
 
@@ -217,8 +213,8 @@ Recipes use BeerJSON 1.0. `POST /api/recipes/calculate` works out the stats for 
 
 ```bash
 # Backend (FastAPI)
-pip install -e ".[dev]"
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8080
+uv sync --locked --extra dev
+uv run uvicorn backend.main:app --reload --host 0.0.0.0 --port 8080
 
 # Frontend (SvelteKit)
 cd frontend

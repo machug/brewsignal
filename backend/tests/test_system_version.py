@@ -55,7 +55,7 @@ def test_bom_is_stripped(tmp_path):
 def test_module_version_matches_repo_file():
     from pathlib import Path
     from backend.routers import system
-    repo_version = (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8-sig").strip()
+    repo_version = (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").replace("\ufeff", "").strip()
     assert system.VERSION == repo_version
 
 
@@ -63,3 +63,10 @@ def test_repeated_bom_only_falls_back(tmp_path):
     f = tmp_path / "VERSION"
     f.write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf\n")
     assert _read_version(f) == "0.0.0"
+
+
+def test_bom_after_whitespace_falls_back(tmp_path, caplog):
+    f = tmp_path / "VERSION"
+    f.write_bytes(b" \xef\xbb\xbf\n\xef\xbb\xbf\n")
+    assert _read_version(f) == "0.0.0"
+    assert _warns(caplog)

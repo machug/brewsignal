@@ -31,7 +31,7 @@ SUDO_PATH = "/usr/bin/sudo"
 def _read_version(path: Path) -> str:
     """Version from the VERSION file; "0.0.0" if missing, blank or unreadable."""
     try:
-        version = path.read_text(encoding="utf-8").lstrip("\ufeff").strip()
+        version = path.read_text(encoding="utf-8").replace("\ufeff", "").strip()
         if not version:
             logger.warning("%s is blank; reporting version 0.0.0", path)
             return "0.0.0"

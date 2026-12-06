@@ -61,19 +61,19 @@ systemctl start bluetooth
 # Prints the reason to stderr on failure.
 version_ok() {
     python3 -c '
-import os, sys
+import os, stat, sys
 p = sys.argv[1]
-if not os.path.exists(p):
-    sys.exit(p + ": VERSION is missing")
-if not os.path.isfile(p):
-    sys.exit(p + ": VERSION is not a regular file")
 try:
+    if not stat.S_ISREG(os.stat(p).st_mode):
+        sys.exit(p + ": VERSION is not a regular file")
     text = open(p, encoding="utf-8").read()
+except FileNotFoundError:
+    sys.exit(p + ": VERSION is missing")
 except UnicodeDecodeError:
     sys.exit(p + ": VERSION is not valid UTF-8")
 except OSError as e:
     sys.exit(p + ": cannot read VERSION (" + str(e) + ")")
-if not text.lstrip("\ufeff").strip():
+if not text.replace("\ufeff", "").strip():
     sys.exit(p + ": VERSION is blank")
 ' "$1"
 }
@@ -113,6 +113,7 @@ elif [ -d "$PROJECT_DIR/backend" ]; then
     cp -r "$PROJECT_DIR/backend" "$INSTALL_DIR/"
     cp -r "$PROJECT_DIR/frontend" "$INSTALL_DIR/" 2>/dev/null || true
     cp "$PROJECT_DIR/pyproject.toml" "$PROJECT_DIR/uv.lock" "$PROJECT_DIR/VERSION" "$INSTALL_DIR/"
+    chmod 0644 "$INSTALL_DIR/VERSION"  # the service runs as pi; root skips mode checks
 else
     echo "Fetching from repository..."
     # Check out in place, never delete the folder: data/ (gitignored) holds

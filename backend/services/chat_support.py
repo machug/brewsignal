@@ -21,7 +21,7 @@ MIN_EXTRACT_CHARS = 20  # shorter user turns ("ok", "thanks") carry nothing wort
 _extracted: dict[str, None] = {}  # turns already extracted (insertion-ordered, bounded)
 
 
-async def _extract_memories_background(messages: list[dict], user_id: str, llm_config):
+async def _extract_memories_background(messages: list[dict], user_id: str):
     """Background task: extract long-term memories from the latest chat turn.
 
     Only the last user message and the reply that followed go to mem0 (not the whole
@@ -39,10 +39,17 @@ async def _extract_memories_background(messages: list[dict], user_id: str, llm_c
         key = hashlib.sha1(f"{user_id}\0{turn[0]['content']}\0{turn[1]['content']}".encode()).hexdigest()
         if key in _extracted:
             return
+        # fresh config: the one captured before the stream may be stale after a key/model change
+        from backend.database import async_session_factory
+        from backend.routers.assistant import get_llm_config
+
+        async with async_session_factory() as db:
+            llm_config = await get_llm_config(db, resolve_model=False)
+        if not llm_config.memory_auto_extract or key in _extracted:
+            return
         _extracted[key] = None
         if len(_extracted) > 500:
             _extracted.pop(next(iter(_extracted)))
-
         result = await add_memory(turn, user_id=user_id, llm_config=llm_config)
         extracted = result.get("results", [])
         if extracted:

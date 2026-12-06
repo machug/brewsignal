@@ -50,6 +50,22 @@ async def test_service_chat_status_and_test_connection():
 
 
 @pytest.mark.asyncio
+async def test_test_connection_env_only_key(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-env")
+    svc = LLMService(LLMConfig(enabled=True, provider=LLMProvider.OPENROUTER, model="m"))
+    with patch("backend.services.llm.service.build_model", lambda c: _fake_model([])):
+        assert (await svc.test_connection())["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_test_connection_whitespace_ui_key(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    svc = LLMService(LLMConfig(enabled=True, provider=LLMProvider.OPENROUTER, model="m", api_key="  \n"))
+    r = await svc.test_connection()
+    assert r["success"] is False and "API key" in r["error"]
+
+
+@pytest.mark.asyncio
 async def test_review_recipe_without_litellm(test_db):
     recipe = Recipe(name="Plain", type="all-grain", batch_size_liters=20, user_id="u")
     recipe.fermentables.append(RecipeFermentable(name="Pale Malt", amount_kg=4.0))
@@ -307,3 +323,25 @@ async def test_keyless_openrouter_skips_model_lookup(test_db, monkeypatch):
     monkeypatch.setattr(assistant, "resolve_openrouter_model", boom)
     await _set_provider(test_db, "openrouter", key="")
     assert (await assistant.get_llm_config(test_db)).model is None
+
+
+@pytest.mark.asyncio
+async def test_get_llm_config_resolve_model_flag(test_db, monkeypatch):
+    from backend.routers import assistant
+
+    calls = []
+
+    async def fake(default):
+        calls.append(default)
+        return "resolved/model"
+
+    monkeypatch.setattr(assistant, "resolve_openrouter_model", fake)
+    await _set_provider(test_db, "openrouter", key="sk-or-x")
+    from backend.models import Config
+    import json
+    test_db.add(Config(key="ai_model", value=json.dumps("")))
+    await test_db.commit()
+    assert (await assistant.get_llm_config(test_db, resolve_model=False)).model is None
+    assert calls == []
+    assert (await assistant.get_llm_config(test_db, resolve_model=True)).model == "resolved/model"
+    assert len(calls) == 1

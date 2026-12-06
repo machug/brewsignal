@@ -16,9 +16,11 @@ LLM Configuration:
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -26,7 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import settings
-from backend.services.llm.config import LLMConfig
+from backend.services.llm.config import DEFAULT_MODELS, LLMConfig, LLMProvider
 from backend.services.llm.model import FAST_MODELS, UnsupportedProvider, api_key_for, openai_base_url
 
 os.environ.setdefault("MEM0_TELEMETRY", "False")  # no phone-home from a home appliance
@@ -34,12 +36,16 @@ os.environ.setdefault("MEM0_TELEMETRY", "False")  # no phone-home from a home ap
 logger = logging.getLogger(__name__)
 
 EMBEDDING_DIMS = 1536  # openai/text-embedding-3-small; must match the qdrant collection
-# mem0 and its local qdrant are synchronous and single-process: run them in a thread, one at a time
-_mem_lock = asyncio.Lock()
+# mem0 and its local qdrant are synchronous and single-process. One dedicated thread runs every
+# lookup/rebuild (get_memory) and mem0 call together, so they never overlap, a cancelled request
+# cannot free the stores while its work still runs, and waiters queue in the executor instead of
+# each blocking a thread of the shared default pool (DNS, httpx, asyncpg).
+_mem_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem0")
 
 # Lazy-loaded memory instance
 _memory_instance = None
 _memory_config_hash = None
+_mem_used = False  # set once any work was queued on the mem0 thread (a build may be in flight)
 
 
 PG_COLLECTION = "mem0"  # pgvector table; mem0 also uses "mem0_entities". user_id lives in payload->>'user_id'
@@ -75,16 +81,26 @@ def _get_llm_provider_config(llm_config: LLMConfig) -> Optional[dict]:
         )
         return None
 
+    if llm_config.requires_api_key:
+        key = api_key_for(llm_config)
+        if not key:
+            return None  # never invent a placeholder key for a hosted provider
+    else:
+        # local/hailo: never send a saved hosted key to a (possibly remote, plain HTTP) Ollama server
+        key = "ollama"
+    provider = llm_config._provider_str()
+    cfg_model = (llm_config.model or "").strip()
+    model = (
+        cfg_model
+        if provider in ("local", "hailo") and cfg_model
+        else FAST_MODELS.get(provider) or cfg_model
+    ) or DEFAULT_MODELS[LLMProvider(provider)]
+
     config = {
         # cheap/fast model: fact extraction does not need the main chat model
         # (self-hosted local/hailo have no per-token cost: keep the user's own small model)
-        "model": (
-            llm_config.model
-            if llm_config._provider_str() in ("local", "hailo") and llm_config.model
-            else FAST_MODELS.get(llm_config._provider_str()) or llm_config.model
-        ),
-        # Ollama-compatible servers ignore the key but the OpenAI client needs one
-        "api_key": api_key_for(llm_config) or "ollama",
+        "model": model,
+        "api_key": key,
         "temperature": 0.1,  # Low temp for factual memory extraction
         "max_tokens": 500,  # Memories should be concise
     }
@@ -97,7 +113,9 @@ def _get_embedder_config(llm_config: LLMConfig) -> Optional[dict]:
     """Get embedder config. Uses OpenAI embeddings if available, else tries alternatives."""
     # OpenAI key (best embeddings), whatever the chat provider. The base URL is pinned to
     # OpenAI so the key only goes to its own host (not OPENAI_BASE_URL, not the chat host).
-    openai_key = os.getenv("OPENAI_API_KEY")
+    provider = llm_config._provider_str()
+    # Same key rule as chat (UI key first, then the provider's env var) when OpenAI is the chat provider
+    openai_key = api_key_for(llm_config) if provider == "openai" else (os.getenv("OPENAI_API_KEY") or "").strip()
     if openai_key:
         return {
             "provider": "openai",
@@ -116,13 +134,13 @@ def _get_embedder_config(llm_config: LLMConfig) -> Optional[dict]:
     # credentials found, code:401"). mem0's openai embedder respects the
     # api_key and openai_base_url config fields, so embeddings work directly
     # — the chat (LLM) side uses mem0's OpenAI provider with the same key and base URL.
-    provider = llm_config._provider_str()
-    if provider == "openrouter" and llm_config.api_key:
+    openrouter_key = api_key_for(llm_config) if provider == "openrouter" else None
+    if openrouter_key:
         return {
             "provider": "openai",
             "config": {
                 "model": "openai/text-embedding-3-small",
-                "api_key": llm_config.api_key.get_secret_value(),
+                "api_key": openrouter_key,
                 "openai_base_url": "https://openrouter.ai/api/v1",
             }
         }
@@ -201,6 +219,54 @@ def get_memory_config(llm_config: LLMConfig) -> Optional[dict]:
     return config
 
 
+def _credentials_digest(llm_config: LLMConfig) -> str:
+    """sha256 over everything credential/endpoint related that the mem0 clients are built from.
+
+    Reads the raw inputs (not the config builders) so it is cheap and never logs warnings."""
+    if not llm_config.is_configured():
+        return ""
+    try:
+        base_url = openai_base_url(llm_config) or ""
+    except UnsupportedProvider:
+        base_url = ""
+    key = (api_key_for(llm_config) or "") if llm_config.requires_api_key else ""
+    parts = [key, base_url, (os.getenv("OPENAI_API_KEY") or "").strip()]
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
+
+
+def _close_obj(inst) -> None:
+    """Release a mem0 instance's sqlite, qdrant clients and pgvector pools."""
+    closers = [getattr(inst, "close", None)]
+    for store in (getattr(inst, "vector_store", None), getattr(inst, "_telemetry_vector_store", None)):
+        closers.append(getattr(getattr(store, "client", None), "close", None))
+        closers.append(getattr(getattr(store, "connection_pool", None), "close", None))
+    for close in closers:
+        try:
+            if close:
+                close()
+        except Exception:
+            logger.debug("Error closing old memory instance", exc_info=True)
+
+
+def _close_instance() -> None:
+    """Release the cached mem0 instance and clear the cache."""
+    global _memory_instance, _memory_config_hash
+    inst, _memory_instance, _memory_config_hash = _memory_instance, None, None
+    if inst is not None:
+        _close_obj(inst)
+
+
+def _pin_llm_client(instance, llm_cfg: dict) -> None:
+    """mem0's OpenAILLM prefers env OPENROUTER_API_KEY over the config key and base URL, so fact
+    extraction could hit the wrong endpoint with the wrong key. Rebuild its client from our config."""
+    from openai import OpenAI
+
+    instance.llm.client = OpenAI(
+        api_key=llm_cfg["api_key"],
+        base_url=llm_cfg.get("openai_base_url") or "https://api.openai.com/v1",
+    )
+
+
 def get_memory(llm_config: Optional[LLMConfig] = None):
     """Get or create the Mem0 memory instance.
 
@@ -209,18 +275,28 @@ def get_memory(llm_config: Optional[LLMConfig] = None):
 
     Returns:
         Memory instance or None if not configured.
+
+    Blocking, and it may close the cached instance: async callers must run it through
+    _run_locked (the single mem0 thread) so no add/delete is in flight on the instance
+    being closed.
     """
     global _memory_instance, _memory_config_hash
 
     # Calculate config hash to detect changes
     if llm_config:
         # not the main model: changing it must not rebuild mem0 (local qdrant allows one client)
-        new_hash = f"{llm_config._provider_str()}:{llm_config.enabled}"
+        # keys/base URLs are hashed (never stored raw) so a changed UI key rebuilds the clients
+        new_hash = f"{llm_config._provider_str()}:{llm_config.enabled}:{_credentials_digest(llm_config)}"
     else:
         new_hash = None
 
     # Return cached instance if config hasn't changed
     if _memory_instance is not None and new_hash == _memory_config_hash:
+        # the model is not in the hash (no rebuild), so follow a changed model in place
+        llm_cfg = _get_llm_provider_config(llm_config) if llm_config else None
+        llm_obj_cfg = getattr(getattr(_memory_instance, "llm", None), "config", None)
+        if llm_cfg and llm_cfg["config"].get("model") and llm_obj_cfg is not None:
+            llm_obj_cfg.model = llm_cfg["config"]["model"]
         return _memory_instance
 
     # Need llm_config to initialize
@@ -231,18 +307,28 @@ def get_memory(llm_config: Optional[LLMConfig] = None):
         return None
 
     try:
-        from mem0 import Memory
-
+        # Drop the old instance first (local qdrant holds an exclusive file lock; a stale instance
+        # must not survive a config change or a get_memory_config error). Runs on the mem0 thread.
+        _close_instance()
         config = get_memory_config(llm_config)
         if config is None:
             return None
-
+        instance = None
         try:
-            _memory_instance = Memory.from_config(config)
+            # Imported only when memory is configured (mem0 and qdrant cost ~46 MB on the Pi),
+            # inside the try so a failed import still closes the pool get_memory_config opened.
+            from mem0 import Memory
+
+            instance = Memory.from_config(config)
+            _pin_llm_client(instance, config["llm"]["config"])
+            _memory_instance = instance
         except Exception:
-            pool = config["vector_store"]["config"].get("connection_pool")
-            if pool is not None:
-                pool.close()  # do not leak a pool when init fails
+            if instance is not None:
+                _close_obj(instance)
+            else:
+                pool = config["vector_store"]["config"].get("connection_pool")
+                if pool is not None:
+                    pool.close()  # do not leak a pool when init fails
             raise
         _memory_config_hash = new_hash
         logger.info(
@@ -260,6 +346,20 @@ def _results(res) -> list[dict]:
     return res.get("results", []) if isinstance(res, dict) else (res or [])
 
 
+async def _run_locked(llm_config: Optional[LLMConfig], fn, lookup=None):
+    """On the single mem0 thread (so calls run one at a time): look up / rebuild the instance, then fn(instance).
+
+    Returns (instance_found, fn result). fn is skipped when the instance is None."""
+    global _mem_used
+    _mem_used = True
+
+    def work():
+        memory = (lookup or get_memory)(llm_config)
+        return (False, None) if not memory else (True, fn(memory))
+
+    return await asyncio.get_running_loop().run_in_executor(_mem_executor, work)
+
+
 async def search_memories_strict(
     query: str,
     user_id: str,
@@ -268,13 +368,11 @@ async def search_memories_strict(
 ) -> Optional[list[dict]]:
     """Semantic search. Returns None when mem0 is unavailable or errors (so callers can
     fall back); an empty list means mem0 ran and found nothing."""
-    memory = get_memory(llm_config)
-    if not memory:
-        return None
     try:
-        async with _mem_lock:
-            res = await asyncio.to_thread(memory.search, query, filters={"user_id": user_id}, top_k=limit)
-        return _results(res)
+        found, res = await _run_locked(
+            llm_config, lambda m: m.search(query, filters={"user_id": user_id}, top_k=limit)
+        )
+        return _results(res) if found else None
     except Exception as e:
         logger.warning(f"Memory search failed: {e}")
         return None
@@ -321,15 +419,10 @@ async def add_memory(
 
     Returns a dict with 'results' (each with 'id'); empty on failure.
     """
-    memory = get_memory(llm_config)
-    if not memory:
-        return {"results": []}
-
     try:
-        async with _mem_lock:
-            result = await asyncio.to_thread(
-                memory.add, messages, user_id=user_id, metadata=metadata, infer=infer
-            )
+        _, result = await _run_locked(
+            llm_config, lambda m: m.add(messages, user_id=user_id, metadata=metadata, infer=infer)
+        )
         return result or {"results": []}
     except Exception as e:
         logger.warning(f"Memory add failed: {e}")
@@ -341,34 +434,41 @@ async def get_all_memories(
     llm_config: Optional[LLMConfig] = None,
 ) -> list[dict]:
     """Get all memories for a user."""
-    memory = get_memory(llm_config)
-    if not memory:
-        return []
-
     try:
-        async with _mem_lock:
-            res = await asyncio.to_thread(memory.get_all, filters={"user_id": user_id}, top_k=1000)
-        return _results(res)
+        found, res = await _run_locked(llm_config, lambda m: m.get_all(filters={"user_id": user_id}, top_k=1000))
+        return _results(res) if found else []
     except Exception as e:
         logger.warning(f"Get all memories failed: {e}")
         return []
 
 
-async def backfill_learnings(db: AsyncSession, llm_config: LLMConfig) -> int:
+async def backfill_learnings(db: AsyncSession) -> int:
     """Add brewing_learnings rows that have no mem0_memory_id into mem0 and store the ids.
 
     Idempotent: rows with an id are skipped, a failed row stays unset and is retried next
-    start. Verbatim (infer=False): one embedding call per row, no LLM. Returns rows added.
+    start. Verbatim (infer=False): one embedding call per row, no LLM. The LLM config is
+    reloaded per row so a key change mid-run takes effect. Returns rows added.
     """
     from backend.models import BrewingLearning
+    from backend.routers.assistant import get_llm_config
 
-    if get_memory(llm_config) is None:
+    llm_config = await get_llm_config(db, resolve_model=False)
+    if not llm_config.is_configured():
+        if _memory_instance is not None or _mem_used:  # no mem0 thread or import when AI is off
+            await _run_locked(llm_config, lambda m: None)  # closes the cached instance
+        return 0
+    found, _ = await _run_locked(llm_config, lambda m: None)
+    if not found:
         return 0
     rows = (await db.execute(
         select(BrewingLearning).where(BrewingLearning.mem0_memory_id.is_(None)).order_by(BrewingLearning.id)
     )).scalars().all()
     added = 0
     for row in rows:
+        llm_config = await get_llm_config(db, resolve_model=False)
+        if not llm_config.is_configured():
+            await _run_locked(llm_config, lambda m: None)  # closes the cached instance
+            break
         res = await add_memory(
             [{"role": "user", "content": f"[{row.category}] {row.learning}"}],
             user_id=row.user_id or "local",
@@ -387,17 +487,10 @@ async def backfill_learnings(db: AsyncSession, llm_config: LLMConfig) -> int:
 async def backfill_learnings_background() -> None:
     """Startup task: backfill with its own session; never raises, skips if memory is off."""
     from backend.database import async_session_factory
-    from backend.routers.assistant import get_llm_config
 
     try:
         async with async_session_factory() as db:
-            llm_config = await get_llm_config(db)
-            if not llm_config.is_configured():
-                logger.info("Assistant memory off: LLM not configured")
-                return
-            if await asyncio.to_thread(get_memory, llm_config) is None:  # init off the loop; logs on/off once
-                return
-            n = await backfill_learnings(db, llm_config)
+            n = await backfill_learnings(db)
             if n:
                 logger.info("Backfilled %d brewing learnings into assistant memory", n)
     except Exception as e:
@@ -430,16 +523,18 @@ async def delete_memory(
     Returns True if deleted; False if absent, not the user's, or memory is off.
     Raises MemoryUnavailable if the vector store failed (caller must not report success).
     """
-    memory = _store_or_raise(llm_config)
-    if not memory:
-        return False
-    try:
-        async with _mem_lock:
-            found = await asyncio.to_thread(memory.get, memory_id)
-            if not found or found.get("user_id") != user_id:
-                return False
-            await asyncio.to_thread(memory.delete, memory_id)
+    def delete(memory) -> bool:
+        found = memory.get(memory_id)
+        if not found or found.get("user_id") != user_id:
+            return False
+        memory.delete(memory_id)
         return True
+
+    try:
+        _, deleted = await _run_locked(llm_config, delete, lookup=_store_or_raise)
+        return bool(deleted)
+    except MemoryUnavailable:
+        raise
     except Exception as e:
         logger.warning(f"Memory delete failed: {e}")
         raise MemoryUnavailable(str(e)) from e
@@ -451,13 +546,11 @@ async def delete_all_memories(
 ) -> bool:
     """Delete all of a user's memories. Raises MemoryUnavailable if the store failed;
     returns False only when memory is off (nothing to delete)."""
-    memory = _store_or_raise(llm_config)
-    if not memory:
-        return False
     try:
-        async with _mem_lock:
-            await asyncio.to_thread(memory.delete_all, user_id=user_id)
-        return True
+        found, _ = await _run_locked(llm_config, lambda m: m.delete_all(user_id=user_id), lookup=_store_or_raise)
+        return found
+    except MemoryUnavailable:
+        raise
     except Exception as e:
         logger.warning(f"Delete all memories failed: {e}")
         raise MemoryUnavailable(str(e)) from e

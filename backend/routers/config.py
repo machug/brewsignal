@@ -119,9 +119,10 @@ SECRET_KEYS = ("ai_api_key", "tavily_api_key")
 
 
 def mask_secret(value) -> str:
-    if not value or not isinstance(value, str):
+    stripped = value.strip() if isinstance(value, str) else ""
+    if not stripped:
         return ""
-    return "****" + value[-4:] if len(value) >= 12 else "****"  # short values: show nothing
+    return "****" + stripped[-4:] if len(stripped) >= 12 else "****"  # short values: show nothing
 
 
 @router.patch("", response_model=ConfigResponse)

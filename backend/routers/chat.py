@@ -693,8 +693,8 @@ async def run_chat(
             nonlocal completed
             messages = result.all_messages()
             await _save(db, thread, messages)
-            if user.user_id and config.memory_auto_extract:
-                _spawn(_extract_memories_background(_conversation(messages), user.user_id, config))
+            if user.user_id:
+                _spawn(_extract_memories_background(_conversation(messages), user.user_id))
             if first_exchange:
                 _spawn(summarize_title(thread_id))
             completed = True

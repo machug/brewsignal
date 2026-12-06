@@ -80,8 +80,9 @@ class ModelsResponse(BaseModel):
     models: list[dict]
 
 
-async def get_llm_config(db: AsyncSession) -> LLMConfig:
-    """Load LLM configuration from database."""
+async def get_llm_config(db: AsyncSession, resolve_model: bool = True) -> LLMConfig:
+    """Load LLM configuration from database. resolve_model=False skips the OpenRouter model
+    lookup (network call) for callers that only embed."""
     result = await db.execute(select(Config))
     config_rows = {row.key: row.value for row in result.scalars().all()}
 
@@ -102,7 +103,8 @@ async def get_llm_config(db: AsyncSession) -> LLMConfig:
 
     model = get_value("ai_model") or None
     if (
-        provider == LLMProvider.OPENROUTER
+        resolve_model
+        and provider == LLMProvider.OPENROUTER
         and not model
         and get_value("ai_enabled", False)
         and (get_value("ai_api_key") or os.environ.get("OPENROUTER_API_KEY"))  # offline, keyless: skip the lookup

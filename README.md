@@ -63,7 +63,7 @@ uvicorn backend.main:app --host 0.0.0.0 --port 8080
   - **Cross-Thread Memory** - Search and recall information from previous conversations
   - **Web Access** - Fetch brewing resources and documentation from the web
   - **Chat Management** - Rename threads, persistent conversation history
-  - Powered by configurable LLM backend (OpenAI, Anthropic, etc. via LiteLLM)
+  - Powered by a configurable LLM backend (OpenRouter, OpenAI, Ollama and other OpenAI-compatible providers)
 - **Data Export** - Download all readings as CSV
 - **Dark Theme** - Easy on the eyes during late-night brew checks
 
@@ -376,7 +376,7 @@ BrewSignal includes an AI-powered brewing assistant that can help with recipe de
 
 Configure the assistant in **System Settings** → **AI Assistant**:
 
-1. **Provider** - Select your LLM provider (OpenAI, Anthropic, Ollama, etc.)
+1. **Provider** - Select your LLM provider (OpenRouter, OpenAI, Ollama, etc.)
 2. **API Key** - Enter your API key (stored securely in the database)
 3. **Model** - Choose the model to use (e.g., gpt-4o, claude-sonnet-4-20250514)
 
@@ -390,7 +390,7 @@ For **Ollama** (local/self-hosted):
 - Pull a model: `ollama pull llama3.2`
 - Select "Ollama" as provider in settings (no API key required)
 
-The assistant uses LiteLLM for provider abstraction, supporting OpenAI, Anthropic, Ollama, Azure, and other backends.
+The assistant uses Pydantic AI with OpenAI-compatible endpoints. Supported providers: OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek, Hugging Face, local Ollama and Hailo-Ollama. Use OpenRouter to reach Anthropic Claude models.
 
 ### Available Tools
 

@@ -647,7 +647,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "review_recipe_style",
-            "description": "ADVANCED: numeric stats compliance against a non-default style, or with auto_fix=true to mechanically adjust the recipe. Rarely needed — review_recipe already returns the same compliance block for the recipe's declared style. Use this ONLY when (a) the user wants to compare against a different BJCP style than the one assigned (pass style_id), or (b) they want auto_fix to attempt mechanical batch-size adjustments. For any plain 'review' / 'style review' request, call review_recipe instead.",
+            "description": "ADVANCED: numeric stats compliance against a non-default style (read-only; never edits the recipe). Rarely needed — review_recipe already returns the same compliance block for the recipe's declared style. Use this ONLY when the user wants to compare against a different BJCP style than the one assigned (pass style_id). For any plain 'review' / 'style review' request, call review_recipe instead.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -658,11 +658,6 @@ TOOL_DEFINITIONS = [
                     "style_id": {
                         "type": "string",
                         "description": "Optional BJCP style ID to review against (e.g., 'bjcp-2021-18b'). If not provided, uses the recipe's assigned style."
-                    },
-                    "auto_fix": {
-                        "type": "boolean",
-                        "description": "If true, automatically adjust recipe to fit within style guidelines where possible (adjusts grain bill, hops, etc.)",
-                        "default": False
                     }
                 },
                 "required": ["recipe_id"]
@@ -1270,7 +1265,19 @@ async def execute_tool(
     elif tool_name in ("review_recipe", "review_recipe_narrative"):
         return await review_recipe(db, user_id=user_id, **arguments)
     elif tool_name == "review_recipe_style":
-        return await review_recipe_style(db, user_id=user_id, **arguments)
+        # auto_fix was removed (it edited recipes without approval); ignore it if a model still sends it.
+        auto_fix = arguments.get("auto_fix")
+        if isinstance(auto_fix, str):
+            auto_fix = auto_fix.strip().lower() in ("true", "1", "yes", "on")
+        result = await review_recipe_style(
+            db, user_id=user_id, **{k: v for k, v in arguments.items() if k != "auto_fix"}
+        )
+        if auto_fix and isinstance(result, dict) and "error" not in result:
+            result["auto_fix_applied"] = False
+            result["auto_fix_note"] = (
+                "This tool never edits recipes. Propose changes and use update_recipe after the user approves."
+            )
+        return result
     # Ingredient reference library tools
     elif tool_name == "search_hop_varieties":
         return await search_hop_varieties(db, **arguments)

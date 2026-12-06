@@ -354,7 +354,15 @@ async def gateway_websocket(
                 return
         else:
             # Legacy: user JWT token (for backwards compatibility)
-            user_id = await get_user_id_from_token(token)
+            try:
+                user_id = await get_user_id_from_token(token)
+            except HTTPException as e:
+                if e.status_code != 503:
+                    raise
+                # accept first: a close before accept becomes a plain HTTP 403, losing 1013
+                await websocket.accept()
+                await websocket.close(code=1013, reason="Try again later")
+                return
             if not user_id:
                 await websocket.close(code=4001, reason="Invalid token")
                 return

@@ -1,6 +1,11 @@
 """User API endpoints for multi-tenant support."""
 
+import asyncio
+import hashlib
+import logging
 import secrets
+import time
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -16,6 +21,133 @@ router = APIRouter(prefix="/api/users", tags=["users"])
 # For cloud mode, tokens are stored in Supabase user metadata
 _local_ingest_tokens: dict[str, str] = {}  # user_id -> token
 
+logger = logging.getLogger(__name__)
+
+# Cloud mode lookup cache: sha256(token) hex -> user_id, rebuilt from Supabase.
+# A token create/regenerate bumps _gen, so a snapshot taken before it is never
+# treated as fresh. At most one refresh runs at a time (_inflight); misses on a
+# fresh cache refresh at most once per _REFRESH_MIN_INTERVAL, and a failed
+# refresh gives 503 for that long.
+# ponytail: per-process cache; a token changed on another instance shows up after the TTL.
+_CACHE_TTL = 300.0
+_REFRESH_MIN_INTERVAL = 30.0
+_PAGE_SIZE = 1000
+_token_cache: dict[str, str] = {}
+_cache_gen = -1
+_gen = 0
+_cache_built_at = float("-inf")
+_last_fail_at = float("-inf")
+_write_ok_gen = 0  # bumped by each successful token write
+_inflight: Optional[asyncio.Task] = None
+_inflight_wgen = 0  # _write_ok_gen when _inflight started
+_inflight_gen = -1  # _gen when the last refresh started reading
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _valid_token(tok) -> bool:
+    # user_metadata is user-editable JSON: skip anything that is not a non-empty string
+    return isinstance(tok, str) and bool(tok)
+
+
+def _created_key(user) -> tuple:
+    """Sort key for the oldest account: a known UTC time first, missing or bad last."""
+    ts = getattr(user, "created_at", None)
+    try:
+        if isinstance(ts, str):
+            ts = datetime.fromisoformat(ts)
+        if isinstance(ts, datetime):
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return (0, ts.astimezone(timezone.utc).isoformat(timespec="microseconds"))
+    except (ValueError, OverflowError):
+        pass
+    return (1, "")
+
+
+def _fetch_token_map(supabase) -> dict[str, str]:
+    """Blocking: page through all Supabase users. Run in a thread."""
+    best: dict[str, tuple] = {}  # token hash -> (created key, user_id)
+    page = 1
+    while True:
+        users = supabase.auth.admin.list_users(page=page, per_page=_PAGE_SIZE)
+        for user in users:
+            tok = (user.user_metadata or {}).get("ingest_token")
+            if not _valid_token(tok):
+                continue
+            # A shared token goes to the oldest account (Supabase lists newest first)
+            key = (_created_key(user), user.id)
+            h = _token_hash(tok)
+            if h not in best or key < best[h]:
+                best[h] = key
+        if len(users) < _PAGE_SIZE:
+            return {h: uid for h, (_, uid) in best.items()}
+        page += 1
+
+
+def _invalidate_token_cache(write_ok: bool = True) -> None:
+    """A token changed (or may have): older snapshots are no longer trusted.
+    After a successful Supabase write, Supabase is reachable again, so drop the
+    failure cooldown and let the next lookup refresh."""
+    global _gen
+    _gen += 1
+    if write_ok:
+        _mark_supabase_up()
+
+
+def _mark_supabase_up() -> None:
+    """A Supabase call worked: end the cooldown, let waiters of a failing refresh retry."""
+    global _last_fail_at, _write_ok_gen
+    _write_ok_gen += 1
+    _last_fail_at = float("-inf")
+
+
+async def _refresh() -> dict[str, str]:
+    global _token_cache, _cache_gen, _cache_built_at, _last_fail_at, _inflight, _inflight_gen
+    gen, wgen = _gen, _write_ok_gen
+    _inflight_gen = gen
+    try:
+        from ..supabase_client import get_supabase_admin
+
+        supabase = get_supabase_admin()
+        if not supabase:
+            raise RuntimeError("Supabase admin not configured")
+        mapping = await asyncio.to_thread(_fetch_token_map, supabase)
+    except Exception:
+        logger.warning("Failed to refresh cloud ingest token cache", exc_info=True)
+        if _write_ok_gen == wgen:  # a write that succeeded meanwhile shows Supabase is back
+            _last_fail_at = time.monotonic()
+        raise
+    finally:
+        _inflight = None
+    _token_cache, _cache_gen, _cache_built_at = mapping, gen, time.monotonic()
+    return mapping
+
+
+async def _save_token(supabase, user_id: str, user_meta: dict, token: str) -> None:
+    """Write the token in a thread. The cache is invalidated when the write really
+    ends, so a write that commits after its request was cancelled still counts."""
+    def ended(t: asyncio.Future) -> None:
+        _invalidate_token_cache(write_ok=not t.cancelled() and t.exception() is None)
+
+    write = asyncio.ensure_future(asyncio.to_thread(
+        supabase.auth.admin.update_user_by_id,
+        user_id,
+        {"user_metadata": {**user_meta, "ingest_token": token}},
+    ))
+    write.add_done_callback(ended)
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        _invalidate_token_cache(write_ok=False)  # the write may still commit
+        raise
+
+
+def _unavailable() -> HTTPException:
+    return HTTPException(503, "Ingest token lookup unavailable, retry later")
+
 
 async def get_or_create_ingest_token(user_id: str) -> str:
     """Get existing ingest token or create a new one."""
@@ -29,18 +161,24 @@ async def get_or_create_ingest_token(user_id: str) -> str:
 
         # Get user metadata
         try:
-            response = supabase.auth.admin.get_user_by_id(user_id)
+            response = await asyncio.to_thread(supabase.auth.admin.get_user_by_id, user_id)
             user_meta = response.user.user_metadata or {}
 
-            if "ingest_token" in user_meta:
+            if _valid_token(user_meta.get("ingest_token")):
+                if _token_hash(user_meta["ingest_token"]) not in _token_cache:
+                    # e.g. saved by a write that timed out: next lookup refreshes.
+                    # A running refresh may have read the old token, so distrust it too,
+                    # except on a cold start (_gen 0: no token write in this process yet).
+                    reading = _inflight is not None and _inflight_gen == _gen and _gen > 0
+                    if _cache_gen == _gen or reading:
+                        _invalidate_token_cache()
+                    else:
+                        _mark_supabase_up()
                 return user_meta["ingest_token"]
 
             # Generate new token
             token = secrets.token_urlsafe(32)
-            supabase.auth.admin.update_user_by_id(
-                user_id,
-                {"user_metadata": {**user_meta, "ingest_token": token}}
-            )
+            await _save_token(supabase, user_id, user_meta, token)
             return token
         except Exception as e:
             raise HTTPException(500, f"Failed to manage ingest token: {e}")
@@ -63,12 +201,12 @@ async def regenerate_ingest_token(user_id: str) -> str:
             raise HTTPException(500, "Supabase not configured")
 
         try:
-            response = supabase.auth.admin.get_user_by_id(user_id)
+            response = await asyncio.to_thread(supabase.auth.admin.get_user_by_id, user_id)
             user_meta = response.user.user_metadata or {}
-            supabase.auth.admin.update_user_by_id(
-                user_id,
-                {"user_metadata": {**user_meta, "ingest_token": token}}
-            )
+        except Exception as e:
+            raise HTTPException(500, f"Failed to regenerate token: {e}")
+        try:
+            await _save_token(supabase, user_id, user_meta, token)
         except Exception as e:
             raise HTTPException(500, f"Failed to regenerate token: {e}")
     else:
@@ -78,30 +216,49 @@ async def regenerate_ingest_token(user_id: str) -> str:
 
 
 async def get_user_id_from_token(token: str) -> Optional[str]:
-    """Look up user_id from ingest token."""
-    if settings.deployment_mode == "cloud":
-        from ..supabase_client import get_supabase_admin
+    """Look up user_id from ingest token.
 
-        supabase = get_supabase_admin()
-        if not supabase:
-            return None
-
-        try:
-            # List users and find one with matching token
-            # Note: This is inefficient for many users - consider a tokens table
-            response = supabase.auth.admin.list_users()
-            for user in response:
-                if user.user_metadata and user.user_metadata.get("ingest_token") == token:
-                    return user.id
-            return None
-        except Exception:
-            return None
-    else:
-        # Local mode: reverse lookup
+    Returns None when the token is unknown. Raises 503 when the cloud lookup
+    cannot be done (Supabase error or not configured).
+    """
+    if settings.deployment_mode != "cloud":
+        # Local mode: constant-time compare against every entry
+        found = None
         for user_id, stored_token in _local_ingest_tokens.items():
-            if stored_token == token:
-                return user_id
-        return None
+            if secrets.compare_digest(stored_token.encode(), token.encode()):
+                found = user_id
+        return found
+
+    global _inflight, _inflight_wgen
+    h = _token_hash(token)
+    for _ in range(2):
+        now = time.monotonic()
+        fresh = _cache_gen == _gen and now - _cache_built_at < _CACHE_TTL
+        if fresh and h in _token_cache:
+            return _token_cache[h]
+        if _inflight is None:
+            if fresh and now - _cache_built_at < _REFRESH_MIN_INTERVAL:
+                return None  # unknown token; do not let misses hammer Supabase
+            if now - _last_fail_at < _REFRESH_MIN_INTERVAL:
+                raise _unavailable()
+            _inflight_wgen = _write_ok_gen
+            _inflight = asyncio.create_task(_refresh())
+            # Read the exception so a refresh with no waiter left logs no "never retrieved" warning
+            _inflight.add_done_callback(lambda t: t.cancelled() or t.exception())
+        wgen = _inflight_wgen  # a refresh started before a successful write may fail
+        try:
+            # shield: a cancelled request does not cancel the shared refresh
+            mapping = await asyncio.shield(_inflight)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if _write_ok_gen != wgen:
+                continue  # Supabase took a write meanwhile: try a new refresh
+            raise _unavailable()
+        if _cache_gen == _gen:
+            return mapping.get(h)
+        # a token changed during that refresh (it may hold a revoked token): refresh again
+    raise _unavailable()
 
 
 @router.post("/claim-data")

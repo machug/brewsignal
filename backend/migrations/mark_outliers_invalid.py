@@ -5,7 +5,7 @@ and marks them as invalid so they're filtered from charts.
 
 Valid ranges:
 - SG: 0.500-1.200 (beer is typically 1.000-1.120)
-- Temp: 32-212°F (freezing to boiling)
+- Temp: 0-100°C (freezing to boiling)
 """
 
 import asyncio
@@ -45,8 +45,8 @@ async def mark_outliers():
         # Find and mark temperature outliers
         temp_result = await session.execute(
             select(Reading).where(
-                Reading.status == "valid",
-                (Reading.temp_calibrated < 32.0) | (Reading.temp_calibrated > 212.0)
+                Reading.status.in_(("valid", "uncalibrated", "incomplete")),
+                (Reading.temp_calibrated < 0.0) | (Reading.temp_calibrated > 100.0)
             )
         )
         temp_outliers = temp_result.scalars().all()
@@ -57,7 +57,7 @@ async def mark_outliers():
             for reading in temp_outliers:
                 logger.info(
                     f"Marking temp outlier: device={reading.device_id}, "
-                    f"timestamp={reading.timestamp}, temp={reading.temp_calibrated:.1f}°F"
+                    f"timestamp={reading.timestamp}, temp={reading.temp_calibrated:.1f}°C"
                 )
                 reading.status = "invalid"
 

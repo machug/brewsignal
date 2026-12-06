@@ -48,6 +48,9 @@ class HydrometerReading:
     gravity_unit: GravityUnit = GravityUnit.SG
     temperature_raw: Optional[float] = None
     temperature_unit: TemperatureUnit = TemperatureUnit.FAHRENHEIT
+    # temperature_raw converted to Celsius, before device calibration (set by IngestManager);
+    # this is what gets stored and broadcast as temp_raw
+    temperature_raw_c: Optional[float] = None
     angle: Optional[float] = None         # Tilt angle (iSpindel/Floaty)
 
     # Metadata

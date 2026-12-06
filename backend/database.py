@@ -827,6 +827,11 @@ async def run_deferred_backfills():
         logger.exception(
             "Deferred recipe backfills failed; will retry on next boot"
         )
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(_repair_http_ingest_invalid_temps)
+    except Exception:
+        logger.exception("HTTP ingest temp repair failed; will retry on next boot")
 
 
 async def _seed_reference_data(force_reseed_styles: bool = False):
@@ -1665,6 +1670,77 @@ def _migrate_fix_temp_outlier_detection(conn):
 
     if fixed_count > 0:
         print(f"Migration: Fixed {fixed_count} readings incorrectly marked invalid by F→C temp check")
+
+
+_HTTP_INGEST_REPAIR_WATERMARK = "http_ingest_invalid_temp_repair_watermark"
+# Re-scan this many ids below the stored watermark: in-flight inserts can commit
+# out of id order, and an old container may still write bad rows during a rolling deploy.
+_HTTP_INGEST_REPAIR_BUFFER = 1000
+
+
+def _repair_http_ingest_invalid_temps(conn) -> None:
+    """Repair HTTP ingest readings wrongly judged by Fahrenheit bounds (tilt_ui-vqac).
+
+    IngestManager checked Celsius temps against 32-212, so iSpindel/GravityMon
+    readings under 32 C were stored 'invalid' and readings of 100-212 C passed.
+    Status carries no reason, so re-check the rule.
+
+    Watermark, not a one-shot flag: config stores the max readings.id covered,
+    with that row's timestamp so a reset or reloaded table is detected.
+    Each boot repairs only ids above (watermark - buffer), through the primary key
+    index, then stores the new max id. So rows written by an old container during a
+    rolling deploy or after a rollback are fixed on the next boot. First run (no
+    watermark) covers every row. Idempotent: repaired rows no longer match.
+
+    The BLE and gateway paths only mark 'invalid' for out-of-range values, so a
+    0-32 C row with in-range SG is never legitimately invalid. Limit: invalid
+    rows carry no reason, so that rule is the only one that can be re-derived.
+    """
+    from sqlalchemy import inspect, text
+
+    insp = inspect(conn)
+    if not (insp.has_table("readings") and insp.has_table("config")):
+        return
+    stored = conn.execute(
+        text("SELECT value FROM config WHERE key = :k"), {"k": _HTTP_INGEST_REPAIR_WATERMARK}
+    ).scalar()
+    top = conn.execute(text("SELECT id, timestamp FROM readings ORDER BY id DESC LIMIT 1")).first()
+    if top is None:
+        # Empty table: nothing to cover; drop any stale watermark
+        conn.execute(text("DELETE FROM config WHERE key = :k"), {"k": _HTTP_INGEST_REPAIR_WATERMARK})
+        return
+    # Watermark is "<id>|<timestamp of that row>". If that row is gone or changed, the
+    # table was reset or reloaded: rescan everything. Corrupt or old-format values also rescan.
+    stored_id, sep, stored_ts = (stored or "").partition("|")
+    try:
+        stored_id = int(stored_id) if sep else 0
+    except ValueError:
+        stored_id = 0
+    if stored_id <= 0 or stored_id > top.id:
+        stored_id = 0  # out of range (also keeps a huge value out of an int4 query)
+    if stored_id:
+        ts = conn.execute(text("SELECT timestamp FROM readings WHERE id = :i"), {"i": stored_id}).scalar()
+        if ts is None or str(ts) != stored_ts:
+            stored_id = 0
+    low = max(stored_id - _HTTP_INGEST_REPAIR_BUFFER, 0)
+    # CAST AS REAL: Postgres float4 stores 1.2 slightly above the double 1.200.
+    # SG-less rows take the adapters' statuses: angle only -> uncalibrated, else incomplete.
+    conn.execute(text(
+        "UPDATE readings SET status = CASE "
+        "WHEN status <> 'invalid' THEN 'invalid' "
+        "WHEN sg_calibrated IS NOT NULL THEN 'valid' "
+        "WHEN angle IS NOT NULL THEN 'uncalibrated' "
+        "ELSE 'incomplete' END "
+        "WHERE id > :low AND ((status IN ('valid', 'uncalibrated', 'incomplete') AND temp_calibrated > 100.0) "
+        "OR (status = 'invalid' AND temp_calibrated >= 0.0 AND temp_calibrated < 32.0 "
+        "AND (sg_calibrated IS NULL OR (sg_calibrated >= CAST(0.500 AS REAL) "
+        "AND sg_calibrated <= CAST(1.200 AS REAL)))))"
+    ), {"low": low})
+    conn.execute(
+        text("INSERT INTO config (key, value) VALUES (:k, :v) "
+             "ON CONFLICT (key) DO UPDATE SET value = excluded.value"),
+        {"k": _HTTP_INGEST_REPAIR_WATERMARK, "v": f"{top.id}|{top.timestamp}"},
+    )
 
 
 def _migrate_add_deleted_at(conn):

@@ -45,6 +45,16 @@ class ISpindelAdapter(BaseAdapter):
         if unit_field == "P":
             gravity_unit = GravityUnit.PLATO
 
+        # Temperature unit: iSpindel firmware can report "F"
+        temp_unit = TemperatureUnit.CELSIUS
+        temp_unit_field = next(
+            (v for v in (payload.get("temp_units"), payload.get("temp-unit"))
+             if isinstance(v, str) and v.strip()),
+            "C",
+        )
+        if temp_unit_field.strip().upper() == "F":
+            temp_unit = TemperatureUnit.FAHRENHEIT
+
         # Extract gravity (may be None or 0 = uncalibrated)
         gravity_raw = None
         raw_gravity = payload.get("gravity")
@@ -111,7 +121,7 @@ class ISpindelAdapter(BaseAdapter):
             gravity_raw=gravity_raw,
             gravity_unit=gravity_unit,
             temperature_raw=temperature_raw,
-            temperature_unit=self.native_temp_unit,
+            temperature_unit=temp_unit,
             angle=angle,
             # Metadata
             rssi=rssi,

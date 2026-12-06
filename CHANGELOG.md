@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-07
+
 ### Fixed
 - **Assistant style check no longer changes recipes by itself** (tilt_ui-ykan) - The `review_recipe_style` tool had an `auto_fix` option that resized a recipe's batch volume and saved it with no approval card. The option is gone. The tool only reads now; recipe changes always go through the approval card.
 - **Version shows 0.0.0 after a fresh install** (tilt_ui-8b5g) - `deploy/install.sh` did not copy the `VERSION` file when installing from a local copy of the code, so System and `/api/system/info` reported 0.0.0. It now copies it, and it stops before the running service is touched if `VERSION` is missing, not UTF-8 or blank, saying which. The app now logs a warning when `VERSION` is missing, blank or unreadable.

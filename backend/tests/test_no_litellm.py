@@ -116,3 +116,194 @@ def test_openrouter_prompt_caching_is_on():
     cfg = LLMConfig(enabled=True, provider=LLMProvider.OPENROUTER, api_key="k", model="anthropic/claude-sonnet-5.5")
     s = model_settings(cfg)
     assert s["openrouter_cache_instructions"] and s["openrouter_cache_tool_definitions"] and s["openrouter_cache_messages"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_not_offered_and_clear_error():
+    from backend.routers.assistant import get_providers
+
+    assert "anthropic" not in [p["id"] for p in await get_providers()]
+    result = await LLMService(LLMConfig(enabled=True, provider=LLMProvider.ANTHROPIC, api_key="k")).test_connection()
+    assert "choose OpenRouter" in result["error"]
+
+
+def test_migration_resets_anthropic_provider_and_is_idempotent():
+    import json
+
+    from sqlalchemy import create_engine, text
+
+    from backend.database import _migrate_reset_anthropic_provider
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)"))
+        for k, v in {"ai_provider": "anthropic", "ai_model": "claude-sonnet-4-5", "ai_api_key": "sk-ant-x"}.items():
+            conn.execute(text("INSERT INTO config VALUES (:k, :v)"), {"k": k, "v": json.dumps(v)})
+        for _ in range(2):
+            _migrate_reset_anthropic_provider(conn)
+            got = {k: json.loads(v) for k, v in conn.execute(text("SELECT key, value FROM config"))}
+            assert got == {"ai_provider": "openrouter", "ai_model": "", "ai_api_key": ""}
+
+
+@pytest.mark.asyncio
+async def test_patch_config_rejects_anthropic(client):
+    r = await client.patch("/api/config", json={"ai_provider": "anthropic"})
+    assert r.status_code == 422
+    assert "OpenRouter" in r.text
+
+
+@pytest.mark.asyncio
+async def test_anthropic_env_key_still_gets_openrouter_message(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+    result = await LLMService(LLMConfig(enabled=True, provider=LLMProvider.ANTHROPIC)).test_connection()
+    assert "choose OpenRouter" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_rejects_anthropic():
+    from fastapi import HTTPException
+
+    from backend.routers.assistant import get_models
+
+    with pytest.raises(HTTPException) as exc:
+        await get_models("anthropic")
+    assert exc.value.status_code == 400
+
+
+def test_unsupported_provider_message():
+    from backend.services.llm.model import UnsupportedProvider
+
+    assert str(UnsupportedProvider("other")) == "Provider 'other' is not supported"
+
+
+@pytest.mark.asyncio
+async def test_connection_supported_provider_with_env_key_only(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env")
+    svc = LLMService(LLMConfig(enabled=True, provider=LLMProvider.OPENAI))
+
+    async def fake_chat(*a, **k):
+        return "hi"
+
+    monkeypatch.setattr(svc, "chat", fake_chat)
+    assert (await svc.test_connection())["success"] is True
+
+
+def _migrate(rows: dict, raw: bool = False):
+    import json
+
+    from sqlalchemy import create_engine, text
+
+    from backend.database import _migrate_reset_anthropic_provider
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)"))
+        for k, v in rows.items():
+            conn.execute(text("INSERT INTO config VALUES (:k, :v)"), {"k": k, "v": v if raw else json.dumps(v)})
+        _migrate_reset_anthropic_provider(conn)
+        return {k: v for k, v in conn.execute(text("SELECT key, value FROM config"))}
+
+
+def test_migration_inserts_missing_model_and_key_rows():
+    assert _migrate({"ai_provider": "anthropic"}) == {
+        "ai_provider": '"openrouter"', "ai_model": '""', "ai_api_key": '""'
+    }
+
+
+def test_migration_keeps_other_providers():
+    rows = {"ai_provider": "openai", "ai_model": "gpt-4o", "ai_api_key": "sk-x"}
+    got = _migrate(rows)
+    assert got == {k: f'"{v}"' for k, v in rows.items()}
+
+
+def test_migration_without_config_table():
+    from sqlalchemy import create_engine
+
+    from backend.database import _migrate_reset_anthropic_provider
+
+    with create_engine("sqlite://").begin() as conn:
+        _migrate_reset_anthropic_provider(conn)  # no raise
+
+
+def test_migration_unquoted_and_invalid_json_values():
+    assert _migrate({"ai_provider": "anthropic"}, raw=True)["ai_provider"] == '"openrouter"'
+    assert _migrate({"ai_provider": "{not json"}, raw=True) == {"ai_provider": "{not json"}
+
+
+async def _set_provider(db, provider, enabled=True, key="sk-ant-x"):
+    import json
+
+    from backend.models import Config
+
+    for k, v in {"ai_enabled": enabled, "ai_provider": provider, "ai_api_key": key}.items():
+        db.add(Config(key=k, value=json.dumps(v)))
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_post_chat_anthropic_is_400_openrouter_hint(client, test_db):
+    await _set_provider(test_db, "anthropic")
+    r = await client.post("/api/chat", json={"id": "t1", "message": {"id": "m", "role": "user", "parts": []}})
+    assert r.status_code == 400
+    assert "choose OpenRouter" in r.text
+
+
+@pytest.mark.asyncio
+async def test_assistant_chat_and_review_are_400_for_anthropic(client, test_db):
+    await _set_provider(test_db, "anthropic")
+    r = await client.post("/api/assistant/chat", json={"messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 400 and "choose OpenRouter" in r.text
+    review = {
+        "name": "x", "style": "American IPA", "og": 1.06, "fg": 1.01, "abv": 6.5, "ibu": 60, "color_srm": 6,
+        "fermentables": [], "hops": [],
+    }
+    r = await client.post("/api/assistant/review-recipe", json=review)
+    assert r.status_code == 400 and "choose OpenRouter" in r.text
+
+
+@pytest.mark.asyncio
+async def test_assistant_status_not_configured_for_anthropic(client, test_db):
+    await _set_provider(test_db, "anthropic")
+    r = await client.get("/api/assistant/status")
+    assert r.status_code == 200 and r.json()["configured"] is False
+
+
+def test_migration_sql_null_provider_value():
+    from sqlalchemy import create_engine, text
+
+    from backend.database import _migrate_reset_anthropic_provider
+
+    with create_engine("sqlite://").begin() as conn:
+        conn.execute(text("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)"))
+        conn.execute(text("INSERT INTO config VALUES ('ai_provider', NULL)"))
+        _migrate_reset_anthropic_provider(conn)
+        assert conn.execute(text("SELECT value FROM config")).scalar() is None
+
+
+@pytest.mark.asyncio
+async def test_anthropic_without_key_is_unsupported_not_unconfigured(client, test_db, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    await _set_provider(test_db, "anthropic", key="")
+    r = await client.post("/api/chat", json={"id": "t1", "message": {"id": "m", "role": "user", "parts": []}})
+    assert r.status_code == 400 and "choose OpenRouter" in r.text
+
+
+@pytest.mark.asyncio
+async def test_disabled_anthropic_is_not_configured(client, test_db):
+    await _set_provider(test_db, "anthropic", enabled=False)
+    r = await client.post("/api/chat", json={"id": "t1", "message": {"id": "m", "role": "user", "parts": []}})
+    assert r.status_code == 400 and "not configured" in r.text
+
+
+@pytest.mark.asyncio
+async def test_keyless_openrouter_skips_model_lookup(test_db, monkeypatch):
+    from backend.routers import assistant
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    async def boom(*a, **k):
+        raise AssertionError("lookup should not run without a key")
+
+    monkeypatch.setattr(assistant, "resolve_openrouter_model", boom)
+    await _set_provider(test_db, "openrouter", key="")
+    assert (await assistant.get_llm_config(test_db)).model is None

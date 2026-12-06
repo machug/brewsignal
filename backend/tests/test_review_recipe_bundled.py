@@ -92,6 +92,7 @@ def _service(chat_return="Looks good."):
     svc.chat = AsyncMock(return_value=chat_return)
     svc.config.effective_model = "test-model"
     svc.config.is_configured.return_value = True
+    svc.config._provider_str.return_value = "openrouter"
     return svc
 
 

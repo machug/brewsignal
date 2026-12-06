@@ -93,6 +93,7 @@ class TestReviewRecipeNarrativeTool:
         mock_service.chat = AsyncMock(return_value="This recipe fits the APA style well.")
         mock_service.config.effective_model = "test-model"
         mock_service.config.is_configured.return_value = True
+        mock_service.config._provider_str.return_value = "openrouter"
 
         with patch(
             "backend.services.llm.tools.recipe.LLMService",
@@ -125,6 +126,7 @@ class TestReviewRecipeNarrativeTool:
         mock_service.chat = fake_chat
         mock_service.config.effective_model = "test-model"
         mock_service.config.is_configured.return_value = True
+        mock_service.config._provider_str.return_value = "openrouter"
 
         with patch(
             "backend.services.llm.tools.recipe.LLMService",
@@ -153,6 +155,7 @@ class TestReviewRecipeNarrativeTool:
         mock_service.chat = AsyncMock(return_value="No style declared.")
         mock_service.config.effective_model = "test-model"
         mock_service.config.is_configured.return_value = True
+        mock_service.config._provider_str.return_value = "openrouter"
 
         with patch(
             "backend.services.llm.tools.recipe.LLMService",
@@ -172,6 +175,7 @@ class TestReviewRecipeNarrativeTool:
     async def test_recipe_not_found_returns_error(self, test_db: AsyncSession):
         mock_service = MagicMock()
         mock_service.config.is_configured.return_value = True
+        mock_service.config._provider_str.return_value = "openrouter"
         with patch(
             "backend.services.llm.tools.recipe.LLMService",
             return_value=mock_service,

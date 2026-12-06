@@ -5,7 +5,7 @@
 	import type { BatchResponse } from '$lib/api';
 	import { getAccessToken } from '$lib/supabase';
 	import { config } from '$lib/config';
-	import { buildChatRequest, newChatId } from '$lib/chat/logic';
+	import { buildChatRequest, chatErrorText, chatFetch, newChatId } from '$lib/chat/logic';
 
 	interface Props {
 		batch: BatchResponse;
@@ -36,6 +36,7 @@
 		id: newChatId(),
 		transport: new DefaultChatTransport({
 			api: '/api/chat',
+			fetch: chatFetch,
 			headers: getAuthHeaders,
 			prepareSendMessagesRequest: ({ id, messages, trigger }) => ({
 				body: buildChatRequest({ id, messages, trigger, context: { batch_id: batch.id } })
@@ -63,7 +64,7 @@
 			.map((m) => ({ id: m.id, role: m.role, text: textOf(m) }))
 			.filter((m) => m.text)
 	);
-	const error = $derived(chat.error && !dismissedError ? 'The assistant hit an error. Try again.' : '');
+	const error = $derived(chat.error && !dismissedError ? chatErrorText(chat.error) : '');
 	// Waiting with nothing streamed yet in the last assistant bubble
 	const showTyping = $derived(isRunning && visible.at(-1)?.role !== 'assistant');
 

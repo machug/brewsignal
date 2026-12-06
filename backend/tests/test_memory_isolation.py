@@ -155,7 +155,7 @@ class TestStoreFailure:
         monkeypatch.setattr(mem, "get_memory", lambda cfg=None: None)
         monkeypatch.setattr(mem, "_memory_instance", None)
         from backend.routers import assistant
-        async def unconfigured(db): return LLMConfig(enabled=False)
+        async def unconfigured(db, resolve_model=True): return LLMConfig(enabled=False)
         monkeypatch.setattr(assistant, "get_llm_config", unconfigured)
         monkeypatch.setattr(memory_router, "get_llm_config", unconfigured)
         await self._seed(test_db)
@@ -201,7 +201,7 @@ async def test_memory_disabled_by_config_delete_all_204(client, test_db, monkeyp
     """Groq chat without an OpenAI key: no embedder, memory is off by design. Deletes must not 503."""
     from backend.routers import assistant
     groq = LLMConfig(enabled=True, provider=LLMProvider.GROQ, api_key="k", model="m")
-    async def cfg(db): return groq
+    async def cfg(db, resolve_model=True): return groq
     monkeypatch.setattr(assistant, "get_llm_config", cfg)
     monkeypatch.setattr(memory_router, "get_llm_config", cfg)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

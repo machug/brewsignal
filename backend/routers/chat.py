@@ -59,6 +59,7 @@ from backend.services.llm.model import (
     _ollama_model,
     build_model,
     model_settings,
+    openai_base_url,
 )
 from backend.services.llm.model import FAST_MODELS
 from backend.services.llm.openrouter import resolve_openrouter_model
@@ -531,7 +532,11 @@ async def summarize_title(thread_id: str) -> Optional[str]:
                 logger.info("Summarizing chat %s title with the local lite LLM", thread_id)
             elif config.is_configured():
                 provider = config._provider_str()
-                name = FAST_TITLE_MODELS.get(provider) or config.model
+                if provider in ("local", "hailo"):
+                    # self-hosted: use the model the user pulled, not a second one
+                    name = (config.model or "").strip() or DEFAULT_MODELS[LLMProvider(provider)]
+                else:
+                    name = FAST_TITLE_MODELS.get(provider) or config.model
                 if provider == "openrouter":
                     name = await resolve_openrouter_model(name)
                 model = build_model(config, name)
@@ -635,12 +640,14 @@ async def run_chat(
         raise HTTPException(status_code=422, detail="Body needs `id` and `message`")
 
     config = await get_llm_config(db)
-    if not config.is_configured():
-        raise HTTPException(status_code=400, detail="AI assistant is not configured. Enable it in Settings.")
     try:
+        if config.enabled:
+            openai_base_url(config)  # unsupported provider is a clearer 400 than "not configured"
+        if not config.is_configured():
+            raise HTTPException(status_code=400, detail="AI assistant is not configured. Enable it in Settings.")
         model = build_model(config)
-    except UnsupportedProvider:
-        raise HTTPException(status_code=400, detail=f"Provider '{config._provider_str()}' is not supported by chat.")
+    except UnsupportedProvider as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     run_input: dict[str, Any] = {
         "id": thread_id, "trigger": body.get("trigger") or "submit-message", "messages": [message],
@@ -690,8 +697,8 @@ async def run_chat(
             nonlocal completed
             messages = result.all_messages()
             await _save(db, thread, messages)
-            if user.user_id and config.memory_auto_extract:
-                _spawn(_extract_memories_background(_conversation(messages), user.user_id, config))
+            if user.user_id:
+                _spawn(_extract_memories_background(_conversation(messages), user.user_id))
             if first_exchange:
                 _spawn(summarize_title(thread_id))
             completed = True

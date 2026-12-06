@@ -447,18 +447,22 @@
 		}
 	}
 
+	let aiModelsToken = 0;
 	async function loadAiModels(provider: string) {
+		const token = ++aiModelsToken;
 		try {
 			const response = await authFetch(`/api/assistant/models/${provider}`);
 			if (response.ok) {
 				const data = await response.json();
-				// Provider may have changed while this request was in flight
-				if (provider !== aiProvider) return;
+				// A newer request may have started while this one was in flight
+				if (token !== aiModelsToken) return;
 				aiModels = data.models;
+			} else if (token === aiModelsToken) {
+				aiModels = [];
 			}
 		} catch (e) {
 			console.error('Failed to load AI models:', e);
-			aiModels = [];
+			if (token === aiModelsToken) aiModels = [];
 		}
 	}
 
@@ -480,7 +484,7 @@
 		aiSuccess = false;
 
 		try {
-			await updateConfig({
+			const result = await updateConfig({
 				ai_enabled: aiEnabled,
 				ai_lite_enabled: aiLiteEnabled,
 				ai_memory_auto_extract: aiMemoryAutoExtract,
@@ -492,10 +496,14 @@
 				ai_temperature: aiTemperature,
 				ai_max_tokens: aiMaxTokens
 			});
-			aiSuccess = true;
-			aiApiKey = null;
-			tavilyApiKey = null;
-			setTimeout(() => (aiSuccess = false), 3000);
+			if (result.success) {
+				aiSuccess = true;
+				aiApiKey = null;
+				tavilyApiKey = null;
+				setTimeout(() => (aiSuccess = false), 3000);
+			} else {
+				aiError = result.error || 'Failed to save AI settings';
+			}
 		} catch (e) {
 			aiError = e instanceof Error ? e.message : 'Failed to save AI settings';
 		} finally {
@@ -509,7 +517,7 @@
 
 		try {
 			// First save the current config
-			await updateConfig({
+			const saved = await updateConfig({
 				ai_enabled: aiEnabled,
 				ai_provider: aiProvider,
 				ai_model: aiModel,
@@ -518,11 +526,17 @@
 				ai_temperature: aiTemperature,
 				ai_max_tokens: aiMaxTokens
 			});
+			if (!saved.success) {
+				aiTestResult = { success: false, error: saved.error || 'Failed to save AI settings' };
+				return;
+			}
 
 			// Then test the connection
 			const response = await authFetch('/api/assistant/test', { method: 'POST' });
-			const result = await response.json();
-			aiTestResult = result;
+			const result = await response.json().catch(() => null);
+			aiTestResult = response.ok && result
+				? result
+				: { success: false, error: result?.error || result?.detail || 'Connection test failed' };
 		} catch (e) {
 			aiTestResult = { success: false, error: e instanceof Error ? e.message : 'Connection test failed' };
 		} finally {
@@ -1673,7 +1687,7 @@
 										<ol>
 											<li>Install from <a href="https://ollama.ai/download" target="_blank" rel="noopener">ollama.ai</a></li>
 											<li>Run: <code>OLLAMA_HOST=0.0.0.0 ollama serve</code></li>
-											<li>Pull a model: <code>ollama pull llama3:8b</code></li>
+											<li>Pull a model: <code>ollama pull qwen2.5:3b</code></li>
 											<li>Enter the remote machine's IP below</li>
 										</ol>
 										{#if localModeActive && aiAccelerator?.available && aiAccelerator?.ollama_server?.running}
@@ -1690,14 +1704,14 @@
 										<p>Local Ollama is recommended for this system.</p>
 										<ol>
 											<li>Install from <a href="https://ollama.ai/download" target="_blank" rel="noopener">ollama.ai</a></li>
-											<li>Pull a model: <code>ollama pull llama3:8b</code></li>
+											<li>Pull a model: <code>ollama pull qwen2.5:3b</code></li>
 											<li>Keep the default URL (localhost)</li>
 										</ol>
 									{:else}
 										<!-- Generic/unknown platform -->
 										<ol>
 											<li>Install from <a href="https://ollama.ai/download" target="_blank" rel="noopener">ollama.ai</a></li>
-											<li>Pull a model: <code>ollama pull llama3:8b</code></li>
+											<li>Pull a model: <code>ollama pull qwen2.5:3b</code></li>
 										</ol>
 										<p class="hint">For remote Ollama, run: <code>OLLAMA_HOST=0.0.0.0 ollama serve</code></p>
 									{/if}

@@ -35,7 +35,7 @@ class LLMProvider(str, Enum):
 
 # Default models per provider
 DEFAULT_MODELS = {
-    LLMProvider.LOCAL: "smollm2:360m",
+    LLMProvider.LOCAL: "qwen2.5:3b",
     LLMProvider.HAILO: "qwen2:1.5b",  # Optimized for Hailo-10H
     LLMProvider.OPENAI: "gpt-4o-mini",
     LLMProvider.ANTHROPIC: "claude-haiku-4-5",
@@ -112,7 +112,7 @@ class LLMConfig(BaseModel):
                     base_model = val
                     break
             if not base_model:
-                base_model = "phi3:mini"
+                base_model = "qwen2.5:3b"
 
         prefix = ""
         for key, val in MODEL_PREFIXES.items():
@@ -136,13 +136,14 @@ class LLMConfig(BaseModel):
         """Check if API key is available from environment variable."""
         env_var = ENV_VAR_NAMES.get(self._provider_str())
         if env_var:
-            return bool(os.environ.get(env_var))
+            return bool(os.environ.get(env_var, "").strip())
         return False
 
     @property
     def has_any_api_key(self) -> bool:
         """Check if API key is available from config or environment."""
-        return bool(self.api_key) or self.has_env_api_key
+        ui_key = self.api_key.get_secret_value().strip() if self.api_key else ""
+        return bool(ui_key) or self.has_env_api_key
 
     def is_configured(self) -> bool:
         """Check if the LLM is properly configured."""

@@ -94,6 +94,7 @@ class TestReviewRecipeUsesDbConfig:
         class FakeLLMService:
             def __init__(self, cfg):
                 self.config = MagicMock()
+                self.config._provider_str.return_value = "openrouter"
                 self.config.effective_model = cfg.model or "test-model"
                 self.config.is_configured.return_value = cfg.enabled and bool(
                     cfg.api_key

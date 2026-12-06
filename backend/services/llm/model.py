@@ -30,13 +30,18 @@ FAST_MODELS = {
     "google": "gemini-1.5-flash",
     "groq": "llama-3.1-8b-instant",
     "deepseek": "deepseek-chat",
-    "local": "smollm2:360m",
+    "local": DEFAULT_MODELS[LLMProvider.LOCAL],  # must support tools and be pulled
     "hailo": "qwen2:1.5b",
 }
 
 
 class UnsupportedProvider(Exception):
-    pass
+    def __init__(self, provider: str = ""):
+        super().__init__(
+            "Anthropic is not supported directly; choose OpenRouter for Claude models"
+            if provider == "anthropic"
+            else f"Provider '{provider}' is not supported"
+        )
 
 
 def _ollama_v1(base_url: str) -> str:
@@ -54,9 +59,9 @@ def model_name(config: LLMConfig) -> str:
 
 
 def api_key_for(config: LLMConfig) -> Optional[str]:
-    if config.api_key:
-        return config.api_key.get_secret_value()
-    return os.environ.get(ENV_VAR_NAMES.get(config._provider_str(), ""))
+    # Strip: a pasted key often carries a trailing newline/space that breaks the auth header
+    ui_key = config.api_key.get_secret_value().strip() if config.api_key else ""
+    return ui_key or os.environ.get(ENV_VAR_NAMES.get(config._provider_str(), ""), "").strip() or None
 
 
 def openai_base_url(config: LLMConfig) -> Optional[str]:
@@ -79,6 +84,9 @@ def build_model(config: LLMConfig, model_name: Optional[str] = None) -> Model:
     provider = config._provider_str()
     name = model_name or config.model or DEFAULT_MODELS[LLMProvider(provider)]
     key = api_key_for(config)
+    if config.requires_api_key and not key:
+        # never hand a provider None: it would fall back to env OPENAI_API_KEY and leak it to another host
+        raise ValueError(f"No API key configured for provider '{provider}'")
     if provider == "openrouter":
         return OpenRouterModel(name, provider=OpenRouterProvider(api_key=key))
     if provider in ("local", "hailo"):

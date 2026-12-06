@@ -21,3 +21,12 @@ def test_frontend_config_keys_are_accepted():
             if bad:
                 missing[str(f.relative_to(FRONTEND))] = bad
     assert not missing, f"frontend sends config keys ConfigUpdate drops: {missing}"
+
+
+def test_mask_secret_strips_whitespace():
+    from backend.routers.config import mask_secret
+
+    assert mask_secret("   \n") == ""
+    assert mask_secret(None) == ""
+    assert mask_secret("  sk-abcdefghijWXYZ \n") == "****WXYZ"
+    assert mask_secret("  short  ") == "****"

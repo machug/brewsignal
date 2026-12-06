@@ -1,6 +1,7 @@
 """AI Brewing Assistant API endpoints."""
 
 import json
+import os
 import logging
 from pathlib import Path
 from typing import Optional
@@ -15,6 +16,7 @@ from backend.database import get_db
 from backend.models import Config, Style
 from backend.services.llm import LLMConfig, LLMProvider, LLMService
 from backend.services.llm.config import DEFAULT_MODELS
+from backend.services.llm.model import UnsupportedProvider, openai_base_url
 from backend.services.llm.openrouter import fetch_openrouter_models, resolve_openrouter_model
 
 # Prompts directory
@@ -78,8 +80,9 @@ class ModelsResponse(BaseModel):
     models: list[dict]
 
 
-async def get_llm_config(db: AsyncSession) -> LLMConfig:
-    """Load LLM configuration from database."""
+async def get_llm_config(db: AsyncSession, resolve_model: bool = True) -> LLMConfig:
+    """Load LLM configuration from database. resolve_model=False skips the OpenRouter model
+    lookup (network call) for callers that only embed."""
     result = await db.execute(select(Config))
     config_rows = {row.key: row.value for row in result.scalars().all()}
 
@@ -99,7 +102,13 @@ async def get_llm_config(db: AsyncSession) -> LLMConfig:
         provider = LLMProvider.LOCAL
 
     model = get_value("ai_model") or None
-    if provider == LLMProvider.OPENROUTER and not model and get_value("ai_enabled", False):
+    if (
+        resolve_model
+        and provider == LLMProvider.OPENROUTER
+        and not model
+        and get_value("ai_enabled", False)
+        and (get_value("ai_api_key") or os.environ.get("OPENROUTER_API_KEY"))  # offline, keyless: skip the lookup
+    ):
         # "Default" must point at a model OpenRouter still serves
         model = await resolve_openrouter_model(DEFAULT_MODELS[LLMProvider.OPENROUTER])
 
@@ -119,6 +128,17 @@ async def get_llm_service(db: AsyncSession = Depends(get_db)) -> LLMService:
     """Dependency to get configured LLM service."""
     config = await get_llm_config(db)
     return LLMService(config)
+
+
+def _require_configured(service: LLMService) -> None:
+    """400 when the assistant is off, unconfigured or on an unsupported provider."""
+    if service.config.enabled:
+        try:
+            openai_base_url(service.config)
+        except UnsupportedProvider as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    if not service.config.is_configured():
+        raise HTTPException(status_code=400, detail="AI assistant is not configured. Enable it in Settings.")
 
 
 @router.get("/status", response_model=StatusResponse)
@@ -141,11 +161,7 @@ async def chat(
     service: LLMService = Depends(get_llm_service),
 ) -> ChatResponse:
     """Send a chat message to the AI assistant."""
-    if not service.config.is_configured():
-        raise HTTPException(
-            status_code=400,
-            detail="AI assistant is not configured. Enable it in Settings.",
-        )
+    _require_configured(service)
 
     try:
         messages = [{"role": m.role, "content": m.content} for m in request.messages]
@@ -181,24 +197,16 @@ async def get_models(provider: str) -> ModelsResponse:
             {"id": "gemma2:2b", "name": "Gemma 2 2B", "description": "Google's efficient model"},
         ],
         "local": [
-            {"id": "smollm2:360m", "name": "SmolLM2 360M", "description": "Very fast, minimal resources"},
-            {"id": "smollm2:135m", "name": "SmolLM2 135M", "description": "Fastest, tiny model"},
-            {"id": "smollm2:1.7b", "name": "SmolLM2 1.7B", "description": "Better quality, still fast"},
-            {"id": "gemma2:2b", "name": "Gemma 2 2B", "description": "Good quality"},
-            {"id": "phi3:mini", "name": "Phi-3 Mini (3.8B)", "description": "High quality"},
-            {"id": "llama3:8b", "name": "Llama 3 8B", "description": "Best quality, needs GPU"},
+            {"id": "qwen2.5:3b", "name": "Qwen 2.5 3B", "description": "Tool calling, small server or fast Pi 5"},
+            {"id": "llama3.2:3b", "name": "Llama 3.2 3B", "description": "Tool calling, similar size"},
+            {"id": "qwen2.5:7b", "name": "Qwen 2.5 7B", "description": "Better tool use, needs ~8GB RAM"},
+            {"id": "llama3.1:8b", "name": "Llama 3.1 8B", "description": "Best quality, needs ~8GB RAM or GPU"},
         ],
         "openai": [
             {"id": "gpt-4o", "name": "GPT-4o", "description": "Most capable, multimodal"},
             {"id": "gpt-4o-mini", "name": "GPT-4o Mini", "description": "Fast and affordable"},
             {"id": "gpt-4-turbo", "name": "GPT-4 Turbo", "description": "Previous flagship"},
             {"id": "gpt-3.5-turbo", "name": "GPT-3.5 Turbo", "description": "Budget option"},
-        ],
-        "anthropic": [
-            {"id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5", "description": "Best balance, smart agents & coding"},
-            {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "description": "Fastest, near-frontier intelligence"},
-            {"id": "claude-opus-4-5", "name": "Claude Opus 4.5", "description": "Most capable, premium"},
-            {"id": "claude-sonnet-4-0", "name": "Claude Sonnet 4", "description": "Previous gen, still excellent"},
         ],
         "google": [
             {"id": "gemini-1.5-pro", "name": "Gemini 1.5 Pro", "description": "Most capable"},
@@ -256,13 +264,6 @@ async def get_providers() -> list[dict]:
             "description": "GPT-4 and GPT-3.5 models",
             "requires_api_key": True,
             "setup_url": "https://platform.openai.com/api-keys",
-        },
-        {
-            "id": "anthropic",
-            "name": "Anthropic",
-            "description": "Claude 3.5 Sonnet, Haiku, and Opus",
-            "requires_api_key": True,
-            "setup_url": "https://console.anthropic.com/settings/keys",
         },
         {
             "id": "google",
@@ -484,11 +485,7 @@ async def review_recipe(
     Returns an AI-generated review analyzing how well the recipe
     fits the declared style, with suggestions for improvement.
     """
-    if not service.config.is_configured():
-        raise HTTPException(
-            status_code=400,
-            detail="AI assistant is not configured. Enable it in Settings.",
-        )
+    _require_configured(service)
 
     try:
         # Look up style guidelines

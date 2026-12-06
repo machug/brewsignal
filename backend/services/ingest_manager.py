@@ -3,7 +3,7 @@
 This is the central pipeline for ingesting readings from any device type:
 1. Parse payload via AdapterRouter
 2. Get or create Device record
-3. Convert units to standard (SG, Fahrenheit)
+3. Convert units to standard (SG, Celsius)
 4. Apply device calibration
 5. Link to active batch (fermenting or conditioning)
 6. Store Reading in database (only if device paired AND batch active)
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 # Valid ranges for outlier filtering
 SG_MIN, SG_MAX = 0.500, 1.200
-TEMP_MIN_F, TEMP_MAX_F = 32.0, 212.0  # Fahrenheit (freezing to boiling)
+TEMP_MIN_C, TEMP_MAX_C = 0.0, 100.0  # Celsius (freezing to boiling)
 
 # Config cache TTL in seconds (refresh every 30s to pick up changes reasonably quickly)
 CONFIG_CACHE_TTL = 30
@@ -155,8 +155,10 @@ class IngestManager:
             )
             return None
 
-        # Step 4: Convert units to standard (SG, Fahrenheit)
+        # Step 4: Convert units to standard (SG, Celsius)
         reading = calibration_service.convert_units(reading)
+        # Celsius temp_raw: temperature_raw stays in the sensor's unit (_sensor_resolution needs it)
+        reading.temperature_raw_c = reading.temperature
 
         # Step 5: Check RSSI threshold (filter weak signals)
         min_rssi = await self._get_min_rssi(db)
@@ -344,9 +346,8 @@ class IngestManager:
         Returns 'invalid' if SG or temperature are outside valid ranges,
         otherwise returns the reading's original status.
 
-        Note: Temperature validation assumes Fahrenheit. The convert_units() method
-        (called earlier in the pipeline) converts Celsius to Fahrenheit, so by the
-        time we reach validation, all temperatures are in Fahrenheit.
+        Note: Temperature validation is in Celsius. convert_units() (called earlier
+        in the pipeline) normalises temperatures to Celsius, the internal unit.
         """
         # Check SG (use calibrated if available, else raw)
         sg = reading.gravity if reading.gravity is not None else reading.gravity_raw
@@ -358,12 +359,12 @@ class IngestManager:
             return ReadingStatus.INVALID.value
 
         # Check temperature (use calibrated if available, else raw)
-        # Temperature is in Fahrenheit after convert_units() call
-        temp = reading.temperature if reading.temperature is not None else reading.temperature_raw
-        if temp is not None and not (TEMP_MIN_F <= temp <= TEMP_MAX_F):
+        # Temperature is in Celsius after convert_units() call
+        temp = reading.temperature if reading.temperature is not None else reading.temperature_raw_c
+        if temp is not None and not (TEMP_MIN_C <= temp <= TEMP_MAX_C):
             logger.warning(
-                "Outlier temperature detected: %.1f°F (valid: %.0f-%.0f) for device %s",
-                temp, TEMP_MIN_F, TEMP_MAX_F, reading.device_id
+                "Outlier temperature detected: %.1f°C (valid: %.0f-%.0f) for device %s",
+                temp, TEMP_MIN_C, TEMP_MAX_C, reading.device_id
             )
             return ReadingStatus.INVALID.value
 
@@ -395,7 +396,7 @@ class IngestManager:
             timestamp=reading.timestamp or datetime.now(timezone.utc),
             sg_raw=reading.gravity_raw,
             sg_calibrated=reading.gravity,
-            temp_raw=reading.temperature_raw,
+            temp_raw=reading.temperature_raw_c,
             temp_calibrated=reading.temperature,
             rssi=reading.rssi,
             battery_voltage=reading.battery_voltage,
@@ -461,7 +462,7 @@ class IngestManager:
             "sg": reading.gravity,
             "sg_raw": reading.gravity_raw,
             "temp": reading.temperature,
-            "temp_raw": reading.temperature_raw,
+            "temp_raw": reading.temperature_raw_c,
             "rssi": reading.rssi,
             "last_seen": serialize_datetime_to_utc(timestamp),
             # Extended fields for multi-hydrometer support

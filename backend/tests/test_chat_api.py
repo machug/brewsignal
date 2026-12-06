@@ -109,6 +109,26 @@ async def _pending_flow(client, db, thread="t1", seed=True):
 
 
 @pytest.mark.asyncio
+async def test_extraction_spawned_even_if_start_config_has_it_off(client, chat_env, monkeypatch):
+    """The chat gate no longer reads memory_auto_extract; _extract_memories_background re-reads it."""
+    import asyncio
+
+    calls = []
+
+    async def rec(*a, **k):
+        calls.append(a)
+
+    async def cfg(db):
+        return LLMConfig(enabled=True, provider="openrouter", model="test/model", api_key="k", memory_auto_extract=False)
+
+    monkeypatch.setattr(chat, "get_llm_config", cfg)
+    monkeypatch.setattr(chat, "_extract_memories_background", rec)
+    assert (await _send(client, "ex1", _user_msg())).status_code == 200
+    await asyncio.sleep(0.05)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_owner_scoping_404(client, chat_env):
     assert (await _send(client, "mine", _user_msg())).status_code == 200
     app.dependency_overrides[require_auth] = lambda: AuthUser(user_id="intruder", email=None, role="user")

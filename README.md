@@ -16,7 +16,7 @@ Name a commercial beer. The assistant researches it, then writes a recipe you ca
 - **Reads the pages it finds** as clean text, including tables and any embedded recipe data.
 - **Watches the video for you.** Paste a YouTube link to a brewery interview or a brew-day video and it reads the captions.
 - **Tunes the numbers.** A preview tool calculates OG, FG, ABV, IBU and colour for a draft recipe. The assistant adjusts the draft until its numbers match the source beer.
-- **Saves a real recipe.** You see the calculated stats before and after, next to the targets, and approve the save. The recipe opens in the recipe editor like any other.
+- **Saves a real recipe.** You see the calculated stats next to the source beer's targets, and approve the save. The recipe opens in the recipe editor like any other.
 
 ### Design a recipe by describing it
 
@@ -26,18 +26,18 @@ Name a commercial beer. The assistant researches it, then writes a recipe you ca
 - a yeast library of 449+ strains, plus hop and fermentable reference libraries,
 - your own hop and yeast inventory and your equipment profiles.
 
-It can also edit an existing recipe in place. Each change is listed in plain words with the stats before and after, and nothing is saved until you approve it.
+It can also edit an existing recipe in place. It lists each change in plain words, with the stats before and after, and asks you to approve it.
 
 ### An AI recipe review that you can track
 
-AI Review scores a recipe against its style with a fixed checklist, so the same recipe gets the same score. Every review is saved with its score, so you can see how each change moved it.
+AI Review scores a saved recipe against its style with a fixed checklist, so scores stay consistent from one review to the next. Each review is saved with its score, so you can see how each change moved it.
 
 ### A fermentation that watches itself
 
 - **Ready to cold crash** - tells you when gravity has held at the expected FG for 48 hours, and waits for any planned dry hop and diacetyl rest first.
 - **Dry hop reminder** - tells you when gravity reaches the dry hop point, with the hops and amounts from the recipe.
 - **Automatic diacetyl rest** - raises the fridge target near the end of fermentation, one time, and never during a cold crash.
-- **Predicted final gravity and time to finish** - from a curve fit that stays inside the yeast's attenuation range.
+- **Predicted final gravity and time to finish** - from a curve fit guided by the recipe FG and the yeast's attenuation.
 - **Alerts on your phone** - stalled fermentation, temperature out of range or rising fast, sensor offline, low battery, heater or cooler on too long.
 
 ## Quick Install (Raspberry Pi)
@@ -56,6 +56,8 @@ To use the assistant, open **System** → **AI Assistant** and add an API key (s
 
 - Raspberry Pi 3B+ or newer
 - Python 3.11+
+- Raspberry Pi OS with a `pi` user (the install script runs the service as `pi`)
+- Node.js 20.19+ or 22.12+ to build the frontend. Install it first: Raspberry Pi OS Bookworm ships Node 18.
 - Bluetooth (built-in or USB) for Tilt and RAPT Pill
 
 ## Features
@@ -107,16 +109,18 @@ To use the assistant, open **System** → **AI Assistant** and add an API key (s
 
 Open **System** → **AI Assistant**:
 
-1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek, Hugging Face, local Ollama or Hailo-Ollama.
+1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models.
 2. **API Key** - stored in the database. `GET /api/config` returns it masked.
 3. **Model** - the OpenRouter list comes from its live catalogue.
 4. **Tavily API Key** (optional) - turns on web search for beer cloning.
 
-The assistant runs on Pydantic AI and talks to each provider through its OpenAI-compatible API. To use Anthropic Claude models, choose OpenRouter. Prompt caching is on for Claude models through OpenRouter, which cuts the cost of long chats.
+The assistant runs on Pydantic AI and talks to each provider through its OpenAI-compatible API. Prompt caching is on for Claude models through OpenRouter, which cuts the cost of long chats.
 
-API keys can also come from environment variables (`OPENAI_API_KEY`, `OPENROUTER_API_KEY` and so on). A key entered in the UI overrides the environment variable.
+LLM provider keys can also come from environment variables (`OPENAI_API_KEY`, `OPENROUTER_API_KEY` and so on). A key entered in the UI overrides the environment variable. The Tavily key and **Test Connection** need the key entered in the UI.
 
-For **Ollama** (local, no API key): install [Ollama](https://ollama.ai), pull a model (`ollama pull llama3.2`) and choose the local provider.
+For **Ollama** (local, no API key): install [Ollama](https://ollama.ai), pull one of the models in the Model list (for example `ollama pull llama3:8b`) and choose the Ollama provider. Small local models work for simple questions; recipe design and cloning need a capable hosted model.
+
+On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background jobs (chat titles) on Hailo-Ollama.
 
 ### What it can see and do
 
@@ -125,7 +129,7 @@ For **Ollama** (local, no API key): install [Ollama](https://ollama.ai), pull a 
 | Recipes | Read, preview, save and edit recipes (saves and edits need your approval); review a recipe |
 | Research | Web search (Tavily), read web pages, read YouTube captions |
 | Reference | Yeast strains, BJCP styles, hop varieties, fermentables |
-| Your brewery | Hop and yeast inventory (stock updates need your approval), equipment profiles |
+| Your brewery | Hop inventory (stock updates need your approval), yeast inventory (read-only), equipment profiles |
 | Fermentation | Active batches, status, history and predictions, temperature control state, ambient conditions |
 | Tasting | Guided tasting sessions, tasting notes, batch reflections |
 | Memory | Saved brewing learnings, search of past chats; manage everything it remembers on the Memory page |
@@ -145,13 +149,13 @@ For **Ollama** (local, no API key): install [Ollama](https://ollama.ai), pull a 
 | iSpindel | HTTP POST to `/api/ingest/ispindel` |
 | GravityMon | HTTP POST to `/api/ingest/gravitymon` (or `/api/ingest/ispindel`; the extended format is detected) |
 
-Devices must be **paired** on the **Devices** page before their readings are saved. Unpaired devices still show live readings on the dashboard.
+New devices appear under **Detected Devices** on the **Devices** page. Pair a device, then assign it to a batch, to save and chart its readings.
 
 ## Batch Management
 
 ### Statuses
 
-- **Planning** and **Brewing** - a device can be assigned and its live readings show, but readings are not saved. The batch follows the recipe's numbers live.
+- **Planning** and **Brewing** - a device can be assigned and its live readings show, but readings are not saved. The batch follows the recipe's numbers live. A Planning batch with a device, a cooler and a target runs the cooler (not the heater) to chill wort before pitching.
 - **Fermenting** - readings are saved and temperature control runs. The batch keeps the recipe's expected OG and FG from when it started, so later recipe edits do not move its alerts or predictions.
 - **Conditioning** - readings are still saved and temperature control still runs.
 - **Completed** and **Archived** - readings are no longer saved and temperature control stops.
@@ -166,10 +170,10 @@ Devices must be **paired** on the **Devices** page before their readings are sav
 
 Set a heater and/or cooler switch from Home Assistant on each batch, with a target temperature (required) and hysteresis.
 
-- Heater turns ON at `target - hysteresis` and OFF at `target + hysteresis`.
-- Cooler turns ON at `target + hysteresis` and OFF at `target - hysteresis`.
+- Heater turns ON at `target - hysteresis` and OFF at `target`.
+- Cooler turns ON at `target + hysteresis` and OFF at `target`.
 - Heater and cooler never run at the same time, and each waits 5 minutes between switches.
-- If the wort reading is more than 15 minutes old, both switch off and an alert is raised.
+- If the wort reading is too old (15 minutes for a Tilt, 45 minutes for RAPT Pill, iSpindel and GravityMon), both switch off and an alert is raised.
 - The heater is limited to 4 hours on. The cooler switches off if it runs 6 hours without cooling the wort, or after 72 hours.
 - Two active batches cannot share a heater, cooler or hydrometer.
 
@@ -180,7 +184,7 @@ Each device has its own pipeline, reset for each new batch:
 - **Kalman filter** - smooths gravity and temperature using the device's measured noise. One bubble spike is held back; three readings in a row that agree count as a real change.
 - **Anomaly detection** - flags a sudden step in gravity (a dry hop, or a moved hydrometer).
 - **Stall detection** - gravity stopped falling while still well above the expected FG.
-- **Predictions** - final gravity and hours remaining, kept inside the yeast's attenuation range.
+- **Predictions** - final gravity and hours remaining. Early on the prediction starts from the recipe FG, bounded by the yeast's attenuation; once fermentation slows, the readings decide.
 
 ## Configuration
 

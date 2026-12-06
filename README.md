@@ -2,224 +2,185 @@
 
 ![CI](https://github.com/machug/brewsignal/actions/workflows/ci.yml/badge.svg) [![Version](https://img.shields.io/github/v/release/machug/brewsignal?label=version)](https://github.com/machug/brewsignal/releases/latest) ![Python](https://img.shields.io/badge/python-3.11+-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
-A modern web interface for monitoring fermentation hydrometers on Raspberry Pi. Supports Tilt, iSpindel, and GravityMon devices.
+A self-hosted brewing app for Raspberry Pi. It watches your fermentation, runs your fermentation fridge, and has an AI brewing assistant that can design a recipe from a description or research a commercial beer and write a clone recipe for it.
 
-![Dashboard](docs/screenshots/dashboard.png)
+Works with Tilt, Tilt Pro, RAPT Pill, iSpindel and GravityMon hydrometers.
+
+## What makes it different
+
+### Clone a beer you love
+
+Name a commercial beer. The assistant researches it, then writes a recipe you can brew.
+
+- **Searches the web** for the brewery's own description, interviews, reviews and published clone recipes (Tavily search).
+- **Reads the pages it finds** as clean text, including tables and any embedded recipe data.
+- **Watches the video for you.** Paste a YouTube link to a brewery interview or a brew-day video and it reads the captions.
+- **Tunes the numbers.** A preview tool calculates OG, FG, ABV, IBU and colour for a draft recipe. The assistant adjusts the draft until its numbers match the source beer.
+- **Saves a real recipe.** You see the calculated stats next to the source beer's targets, and approve the save. The recipe opens in the recipe editor like any other.
+
+### Design a recipe by describing it
+
+"A hazy pale ale around 5.5% with the hops I have in stock." The assistant builds the recipe from:
+
+- the BJCP style guidelines,
+- a yeast library of 449 strains, plus hop and fermentable reference libraries,
+- your own hop and yeast inventory and your equipment profiles.
+
+It can also edit an existing recipe in place. It lists each change in plain words, with the stats before and after, and asks you to approve it.
+
+### An AI recipe review that you can track
+
+AI Review scores a saved recipe against its style with a fixed checklist, so scores stay consistent from one review to the next. Reviews run from the recipe page or by the assistant are saved with their score, so you can see how each change moved it.
+
+### A fermentation that watches itself
+
+- **Ready to cold crash** - tells you when gravity has held at the expected FG for 48 hours, and waits for any planned dry hop and diacetyl rest first.
+- **Dry hop reminder** - tells you when gravity reaches the dry hop point, with the hops and amounts from the recipe.
+- **Automatic diacetyl rest** - raises the fridge target near the end of fermentation, one time, and never during a cold crash.
+- **Predicted final gravity and time to finish** - from a curve fit guided by the recipe FG and the yeast's attenuation.
+- **Alerts on your phone** - stalled fermentation, temperature out of range or rising fast, sensor offline, low battery, heater or cooler on too long.
 
 ## Quick Install (Raspberry Pi)
 
 ```bash
 git clone https://github.com/machug/brewsignal.git
 cd brewsignal
-python3 -m venv venv && source venv/bin/activate
-pip install -e .
-uvicorn backend.main:app --host 0.0.0.0 --port 8080
+sudo ./deploy/install.sh
 ```
+
+The script installs BrewSignal to `/opt/brewsignal` as a systemd service and builds the frontend. Open `http://<raspberry-pi-ip>:8080`.
+
+To use the assistant, open **System** → **AI Brewing Assistant** and add an API key (see [AI Brewing Assistant](#ai-brewing-assistant)).
+
+### Requirements
+
+- Raspberry Pi 3B+ or newer
+- Python 3.11+
+- Raspberry Pi OS with a `pi` user (the install script runs the service as `pi`)
+- Node.js 22.12+ (or 24+) with npm 8+, to build the frontend. Install it before you run the install script. Raspberry Pi OS Bookworm ships Node 18, so install Node 22 from [NodeSource](https://github.com/nodesource/distributions). The script checks this first and stops without changing anything if Node is too old.
+- Bluetooth (built-in or USB) for Tilt and RAPT Pill
 
 ## Features
 
-- **Multi-Device Support** - Tilt (BLE), iSpindel (HTTP), GravityMon (HTTP) hydrometers
-- **Real-time Monitoring** - Live SG and temperature readings via WebSocket
-- **Historical Charts** - Interactive uPlot charts with crosshair tooltips, 1H/6H/24H/7D/30D time ranges
-- **Calibration** - Linear interpolation (Tilt) and polynomial calibration (iSpindel/GravityMon)
-- **Unit Conversion** - Display gravity as SG, Plato, or Brix; temperature as °C or °F
-- **RSSI Filtering** - Filter weak Bluetooth signals to reduce noise from distant devices
-- **Reading Smoothing** (v2.4.0) - Configurable moving average filter to reduce sensor noise
-- **Outlier Validation** (v2.4.0) - Physical impossibility checks reject invalid readings
-- **Machine Learning Pipeline** (v2.5.0) - Advanced predictive fermentation analytics
-  - **Kalman Filtering** - Optimal noise reduction for SG/temp/RSSI measurements
-  - **Anomaly Detection** - Automatic stuck fermentation and temperature spike detection
-  - **Curve Fitting** - Exponential decay model predicts final gravity and completion time
-  - **Model Predictive Control** - Intelligent heater control with overshoot prevention
-  - **Per-Device State Isolation** - Separate ML pipelines prevent cross-contamination
-- **Home Assistant Integration** - Display ambient temperature/humidity from HA sensors
-- **MQTT Publishing** (v2.10.0) - Publish fermentation data to Home Assistant via MQTT auto-discovery
-  - Automatic sensor creation in Home Assistant when batches start fermenting
-  - Sensors: gravity, temperature, ABV, status, days fermenting, heater/cooler state
-  - Compatible with voice assistants (Alexa, Google Home) via Home Assistant
-  - Fire-and-forget publishing - MQTT failures don't block reading storage
-- **Dual-Mode Temperature Control** (v2.4.0) - Independent heater AND cooler control per batch
-  - Heating-only, cooling-only, or full dual-mode operation
-  - Batch-specific temperature targets and hysteresis settings
-  - Manual override controls (Force ON/OFF) per device per batch
-  - Real-time heater and cooler state monitoring with visual indicators
-  - Mutual exclusion logic prevents simultaneous heating and cooling
-  - Minimum 5-minute cycle protection for equipment safety
-- **Batch Lifecycle Management** (v2.4.0) - Soft delete, restoration, and data maintenance
-  - Tab-based navigation (Active, Completed, Deleted)
-  - Orphaned data detection and cleanup
-  - Safe batch deletion with preview mode
-- **Weather Alerts** - Predictive alerts when forecast temps may affect fermentation
-- **BeerXML Import & Batch Tracking** - Import recipes with full ingredients, link readings to batches, track against targets
-- **Yeast Library** (v2.8.0) - Comprehensive yeast strain database with 449+ strains
-  - Scraped from Beer Maverick with detailed fermentation data
-  - Filter by producer, type (ale/lager/wild), form (dry/liquid), and flocculation
-  - Temperature ranges, attenuation, and alcohol tolerance for each strain
-  - Batch yeast assignment with ability to override recipe yeast
-  - Search and browse yeast strains with detailed property cards
-- **AI Brewing Assistant** (v2.9.0) - Conversational AI for brewing guidance
-  - Streaming chat interface (Pydantic AI + Vercel AI SDK) for real-time responses
-  - **Tool-Augmented** - Access to yeast library, style guides, inventory, fermentation data
-  - **Cross-Thread Memory** - Search and recall information from previous conversations
-  - **Web Access** - Fetch brewing resources and documentation from the web
-  - **Chat Management** - Rename threads, persistent conversation history
-  - Powered by configurable LLM backend (OpenAI, Anthropic, etc. via LiteLLM)
-- **Data Export** - Download all readings as CSV
-- **Dark Theme** - Easy on the eyes during late-night brew checks
+**Monitoring**
+- Live gravity and temperature over WebSocket
+- Charts with 1H/6H/24H/7D/30D/All ranges, filtered gravity and temperature lines, and heating and cooling bands
+- Gravity as SG, Plato or Brix; temperature as °C or °F
+- Calibration per device
+- Readings are kept permanently; export to CSV
 
-## Device Pairing (v2.3.0+)
+**Temperature control** (through Home Assistant)
+- Heater, cooler, or both, per batch
+- Hysteresis control; heater and cooler never run together
+- Safety cut-outs: stale sensor, heater on too long, cooler not cooling
+- Manual override per device
 
-Tilt devices must be **paired** before readings are logged. This prevents data pollution from nearby devices.
+**Batches**
+- Lifecycle: Planning → Brewing → Fermenting → Conditioning → Completed → Archived
+- Brew day timer, chilling progress and checklist
+- Guided tasting notes and batch reflections
+- Soft delete and restore
 
-- Navigate to **Devices** page to pair/unpair devices
-- Only paired devices log readings and can be assigned to batches
-- Unpaired devices still appear on dashboard with live readings
+**Recipes**
+- Import BeerXML, BeerJSON, Brewfather JSON and BrewSignal files
+- Export to Brewfather from the recipe page; BeerJSON and BrewSignal v2 export through the API
+- OG, FG, ABV, IBU and colour calculated by the server on every read, with whirlpool hop-stand IBU
+- Scale a recipe to a vessel preset (Grainfather, BrewZilla, Braumeister, corny keg) or any size
+- Warnings when a recipe does not fit your equipment
+- Water profiles and salt additions
 
-## Machine Learning Pipeline (v2.5.0)
+**Inventory and libraries**
+- Hop, yeast and equipment inventory; paste a hop list into the assistant to update stock
+- Yeast, hop, fermentable and BJCP style libraries
 
-BrewSignal includes an advanced ML pipeline for predictive fermentation analytics. Each Tilt maintains isolated state to prevent cross-contamination.
+**Integrations**
+- Home Assistant: ambient sensors, heater and cooler switches
+- MQTT auto-discovery: batch gravity, temperature, ABV and status appear as Home Assistant sensors
+- Phone and browser push notifications
+- Weather forecast alerts
 
-### Components
+**Interface**
+- Light and dark theme
+- Works on phone, tablet and desktop
 
-**Kalman Filtering** - Optimal state estimation for noisy sensor data
-- Extended Kalman Filter (EKF) tracks SG, temperature, and RSSI
-- Adaptive process noise scaling based on measurement intervals
-- Provides filtered values and velocity/acceleration estimates
+## AI Brewing Assistant
 
-**Anomaly Detection** - Rule-based detection of fermentation issues
-- Stuck fermentation (no SG change over 24+ hours)
-- Temperature spikes (>5°F increase in <1 hour)
-- Signal drops (RSSI below -90 dBm)
-- Early warning system for intervention
+### Setup
 
-**Curve Fitting** - Exponential decay model for predictions
-- Predicts final gravity (FG) from historical SG trajectory
-- Estimates hours remaining until fermentation completes
-- Automatic model retraining as data accumulates
+Open **System** → **AI Brewing Assistant** and turn on **Enable AI Assistant**:
 
-**Model Predictive Control (MPC)** - Intelligent temperature control
-- Learns thermal model from heating/cooling data
-- Predicts temperature trajectory over 2-hour horizon
-- Computes optimal heater action with 10x overshoot penalty
-- Prevents temperature swings and wasted energy
+1. **Provider** - OpenRouter, OpenAI, Google AI, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. The assistant needs a model that can call tools on every message. The Ollama list offers only models that can (default `qwen2.5:3b`); run `ollama pull qwen2.5:3b` on the Ollama machine before the first chat.
+2. **API Key** - stored in the database. `GET /api/config` returns it masked.
+3. **Model** - the OpenRouter list comes from its live catalogue.
+4. **Web search API key (Tavily)** (optional) - turns on web search for beer cloning.
 
-### Configuration
+The assistant runs on Pydantic AI and talks to each provider through its OpenAI-compatible API. Prompt caching is on for Claude models through OpenRouter, which cuts the cost of long chats.
 
-```python
-from backend.ml.config import MLConfig
-from backend.ml.pipeline_manager import MLPipelineManager
+On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background jobs (chat titles) on Hailo-Ollama.
 
-# Configure ML components (all enabled by default)
-config = MLConfig(
-    enable_kalman_filter=True,
-    enable_anomaly_detection=True,
-    enable_predictions=True,
-    enable_mpc=True,
-)
+### What it can see and do
 
-# Create pipeline manager (one instance per device)
-manager = MLPipelineManager(config=config)
+| Area | Tools |
+|------|-------|
+| Recipes | Read, preview, save and edit recipes; review a recipe |
+| Research | Web search (Tavily), read web pages, read YouTube captions |
+| Reference | Yeast strains, BJCP styles, hop varieties, fermentables |
+| Your brewery | Hop inventory (stock updates need your approval), yeast inventory (read-only), equipment profiles |
+| Fermentation | Active batches, status, history and predictions, temperature control state, ambient conditions |
+| Tasting | Guided tasting sessions, tasting notes, batch reflections |
+| Memory | Saved brewing learnings, search of past chats; manage everything it remembers under **System** → **AI Brewing Assistant** → **Manage memory** |
 
-# Process a reading
-result = manager.process_reading(
-    device_id="RED",
-    sg=1.050,
-    temp=68.0,
-    rssi=-60,
-    time_hours=24.0,
-    ambient_temp=65.0,
-    heater_on=True,
-    target_temp=70.0,
-)
+### Safety
 
-# Result structure:
-# {
-#   "kalman": {
-#     "sg_filtered": 1.0498,
-#     "temp_filtered": 68.1,
-#     "rssi_filtered": -60.2,
-#     "sg_velocity": -0.002,  # SG/hour
-#   },
-#   "anomaly": {
-#     "is_anomaly": False,
-#     "reason": None,
-#   },
-#   "predictions": {
-#     "fitted": True,
-#     "predicted_fg": 1.012,
-#     "hours_remaining": 72.5,
-#   },
-#   "mpc": {
-#     "heater_on": True,
-#     "predicted_temp": 69.8,
-#     "has_model": True,
-#   }
-# }
-```
+- The assistant opens a link on its own only if it came from your message or a search result. For any other link it shows the full address and asks first. YouTube links are the exception: it reads the captions of any YouTube video without asking.
+- It cannot fetch addresses on your home network (the Pi, Home Assistant, the router).
+- Images in its replies are shown as links, not loaded automatically.
 
-### Dependencies
+## Supported Hydrometers
 
-ML features require additional packages (installed automatically with `pip install -e '.[dev]'`):
-- `numpy` - Numerical computing
-- `scipy` - Optimization and curve fitting
-- `scikit-learn` - Machine learning utilities
+| Device | Connection |
+|--------|------------|
+| Tilt and Tilt Pro | Bluetooth |
+| RAPT Pill | Bluetooth |
+| iSpindel | HTTP POST to `/api/ingest/ispindel` |
+| GravityMon | HTTP POST to `/api/ingest/gravitymon` (or `/api/ingest/ispindel`; the extended format is detected) |
 
-### Validation
+New devices appear on **System** → **Paired devices**, under **Detected Devices**. Pair a device, then assign it to a Fermenting or Conditioning batch whose readings are not paused, to save and chart its readings. Until then, iSpindel and GravityMon posts get an HTTP 400 reply, even though the device is registered.
 
-Validate ML pipeline on Raspberry Pi:
+## Batch Management
 
-```bash
-ssh pi@192.168.4.218
-cd /opt/brewsignal
-source .venv/bin/activate
+### Statuses
 
-# Run validation script
-python validate_ml_isolation.py
+- **Planning** and **Brewing** - a device can be assigned and its live readings show, but readings are not saved. The batch follows the recipe's numbers live. A Planning batch with a device, a cooler and a target runs the cooler (not the heater) to chill wort before pitching.
+- **Fermenting** - readings are saved and temperature control runs. The batch keeps the recipe's expected OG and FG from when it started, so later recipe edits do not move its OG and FG based alerts or predictions. Dry hop reminders still follow the recipe's current hops. If the batch has no yeast of its own, yeast temperature alerts and predictions also use the recipe's current yeast.
+- **Conditioning** - readings are still saved and temperature control still runs.
+- **Completed** and **Archived** - readings are no longer saved and temperature control stops.
 
-# Check service logs
-sudo journalctl -u brewsignal -n 100 --no-pager | grep -E "(ML|Kalman|MPC)"
-```
+### Deleting
 
-See `ML_VALIDATION_GUIDE.md` for comprehensive validation procedures.
+- **Soft delete** hides a batch and keeps its readings. Restore it from the Deleted tab.
+- **Hard delete** removes the batch and its readings. It cannot be undone.
+- **System** → **Maintenance** finds and cleans up readings of deleted batches, with a preview first.
 
-## Requirements
+## Temperature Control
 
-- Raspberry Pi (3B+ or newer recommended)
-- Python 3.11+
-- Bluetooth adapter (built-in or USB) for Tilt devices
-- Supported hydrometer: Tilt, iSpindel, or GravityMon
+Set a heater and/or cooler switch from Home Assistant on each batch, with a target temperature (required) and hysteresis.
 
-## Quick Start
+- Heater turns ON at `target - hysteresis` and OFF at `target`.
+- Cooler turns ON at `target + hysteresis` and OFF at `target`.
+- Heater and cooler never run at the same time, and each waits 5 minutes between switches.
+- If the wort reading is too old (15 minutes for a Tilt, 45 minutes for RAPT Pill, iSpindel and GravityMon), both switch off and an alert is raised.
+- The heater is limited to 4 hours on. The cooler switches off if it runs 6 hours without cooling the wort, or after 72 hours.
+- Two active batches cannot share a heater, cooler or hydrometer.
 
-### Installation
+## Fermentation Analytics
 
-```bash
-# Clone the repository
-git clone https://github.com/machug/brewsignal.git
-cd brewsignal
+Each device has its own pipeline, reset for each new batch:
 
-# Create virtual environment and install
-python3 -m venv venv
-source venv/bin/activate
-pip install -e .
-
-# Run the server
-uvicorn backend.main:app --host 0.0.0.0 --port 8080
-```
-
-Access the UI at `http://<raspberry-pi-ip>:8080`
-
-### Systemd Service (Production)
-
-```bash
-# Copy service file
-sudo cp deploy/brewsignal.service /etc/systemd/system/
-
-# Enable and start
-sudo systemctl daemon-reload
-sudo systemctl enable brewsignal
-sudo systemctl start brewsignal
-```
+- **Kalman filter** - smooths gravity and temperature using a noise profile per device type (measured on a Tilt, assumed for the others). One bubble spike is held back; three readings in a row that agree count as a real change.
+- **Anomaly detection** - flags a sudden step in gravity (a dry hop, or a moved hydrometer).
+- **Stall detection** - gravity stopped falling while still well above the expected FG.
+- **Predictions** - final gravity and hours remaining. Early on the prediction starts from the recipe FG, bounded by the yeast's attenuation; once fermentation slows, the readings decide.
 
 ## Configuration
 
@@ -227,355 +188,56 @@ sudo systemctl start brewsignal
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `SCANNER_MOCK` | Enable mock scanner for development | `false` |
-| `SCANNER_FILES_PATH` | Path to TiltPi JSON files (legacy mode) | - |
-| `SCANNER_RELAY_HOST` | IP of remote TiltPi to relay from | - |
+| `SCANNER_MOCK` | Simulated readings for development | `false` |
+| `SCANNER_FILES_PATH` | Read TiltPi JSON files (legacy) | - |
+| `SCANNER_RELAY_HOST` | Relay readings from a remote TiltPi | - |
 
-### Scanner Modes
+Most other settings are on the **System** page. Advanced overrides, such as temperature-control safety limits (`BREWSIGNAL_*`) and ML tuning (`TILT_ML_*`), are environment variables.
 
-1. **BLE Mode** (default) - Direct Bluetooth scanning for Tilt devices
-2. **Mock Mode** - Simulated readings for development (`SCANNER_MOCK=true`)
-3. **File Mode** - Read from TiltPi JSON files (`SCANNER_FILES_PATH=/home/pi`)
-4. **Relay Mode** - Fetch from remote TiltPi (`SCANNER_RELAY_HOST=192.168.1.100`)
+### Push Notifications
 
-### Reading Smoothing (v2.4.0)
+Open BrewSignal from an HTTPS address (for example through Tailscale), add it to the Home Screen (needed on iPhone), then go to **System** → **Notifications** and press **Enable notifications on this device**.
 
-Configure in System Settings:
-- **Smoothing Enabled** - Apply moving average filter to raw readings
-- **Smoothing Samples** - Number of samples for moving average (default: 5)
+## API
 
-Smoothing is applied after calibration but before storage, benefiting all consumers (charts, exports, Home Assistant).
+Interactive API documentation:
 
-### Temperature Control
+- Swagger: `http://<raspberry-pi-ip>:8080/docs`
+- Scalar: `http://<raspberry-pi-ip>:8080/scalar`
 
-Configure per batch in Batch form:
-- **Heating-only Mode** - Set only `heater_entity_id` from Home Assistant
-- **Cooling-only Mode** - Set only `cooler_entity_id` from Home Assistant
-- **Dual-mode** - Set both for full temperature regulation
-- **Temperature Target** - Desired fermentation temperature
-- **Hysteresis** - Temperature buffer to prevent oscillation (symmetric for heat/cool)
-- **Manual Override** - Force heater/cooler ON/OFF for testing
+Main groups: `/api/devices`, `/api/ingest`, `/api/batches`, `/api/recipes`, `/api/control`, `/api/chat`, `/api/memory`, `/api/push`, `/api/config`, `/api/system`. Live readings stream on `/ws`. `/log.csv` exports all readings.
 
-Control logic:
-- Heater turns ON when `temp <= (target - hysteresis)`, OFF when `temp >= (target + hysteresis)`
-- Cooler turns ON when `temp >= (target + hysteresis)`, OFF when `temp <= (target - hysteresis)`
-- Mutual exclusion enforced (heater and cooler never run simultaneously)
-- Minimum 5-minute cycle time protects compressor equipment
-
-## Batch Management
-
-### Batch Statuses
-
-- **Planning** - Pre-fermentation planning phase. Device can be assigned and readings are visible on dashboard for OG validation, but readings are NOT stored in database.
-- **Fermenting** - Active fermentation. Readings are logged to database and linked to batch. Temperature control is active.
-- **Conditioning** - Post-fermentation conditioning/cold crash phase. Readings continue to be logged for temperature monitoring. Temperature control remains active.
-- **Completed** - Batch is finished and packaged. Readings are no longer stored in database. Temperature control is stopped.
-
-### Reading Storage Rules
-
-- Readings are ONLY stored when batch status is "Fermenting" or "Conditioning"
-- Live readings always visible on dashboard (via WebSocket) regardless of status
-- Device must be paired for readings to appear on dashboard
-- Planning phase allows OG validation without database pollution
-- Completed phase stops logging to preserve final state
-
-### Batch Lifecycle (v2.4.0)
-
-**Tab-Based Navigation:**
-- **Active Tab** - Shows batches with status "planning" or "fermenting" (not deleted)
-- **Completed Tab** - Shows batches with status "completed" or "conditioning" (not deleted)
-- **Deleted Tab** - Shows soft-deleted batches (restorable)
-
-**Soft Delete:**
-- Batches can be soft-deleted to preserve historical data
-- Soft-deleted batches are hidden from active views but restorable
-- Readings remain linked to soft-deleted batches
-
-**Hard Delete:**
-- Permanently removes batch and cascades to all linked readings
-- Use with caution - this operation cannot be undone
-
-**Data Maintenance:**
-- Access `/system/maintenance` to detect orphaned readings
-- Orphaned readings are linked to soft-deleted batches
-- Preview cleanup operations (dry-run mode) before executing
-- Safe cleanup only removes readings for deleted batches
-
-## Yeast Library (v2.8.0)
-
-BrewSignal includes a comprehensive yeast strain database with 449+ strains scraped from [Beer Maverick](https://beermaverick.com/yeasts/).
-
-### Features
-
-- **Browse & Search** - Full-text search across strain names and producers
-- **Filter by Properties** - Producer, type (ale/lager/wild/hybrid), form (dry/liquid), flocculation
-- **Detailed Strain Cards** - Each strain displays:
-  - Fermentation temperature range (°C)
-  - Attenuation range (%)
-  - Flocculation (low/medium/high/very_high)
-  - Alcohol tolerance
-  - Producer and product ID
-- **Batch Integration** - Assign yeast strains to batches, overriding recipe yeast if desired
-
-### Data Source
-
-Yeast data is scraped from Beer Maverick using `scripts/scrape_beermaverick.py` and stored in `backend/seed/yeast_strains.json`. The database is seeded on application startup.
-
-**Updating Yeast Data:**
-
-```bash
-# Re-scrape yeast data from Beer Maverick
-python scripts/scrape_beermaverick.py
-
-# Refresh database (requires app restart or API call)
-curl -X POST http://localhost:8080/api/yeast/refresh
-```
-
-### Producers
-
-The database includes strains from major yeast producers:
-- White Labs (WLP series)
-- Wyeast (WY series)
-- Fermentis (SafAle, SafLager)
-- Lallemand (LalBrew)
-- Imperial Yeast
-- Omega Yeast Labs
-- Escarpment Labs
-- Mangrove Jack's
-- And many more...
-
-## AI Brewing Assistant (v2.9.0)
-
-BrewSignal includes an AI-powered brewing assistant that can help with recipe development, fermentation monitoring, and brewing questions.
-
-### Features
-
-- **Tool-Augmented Responses** - The assistant has direct access to:
-  - Yeast strain database (449+ strains with fermentation characteristics)
-  - BJCP style guidelines (116 beer styles)
-  - Hop and fermentable reference libraries
-  - Your inventory (hops, yeast, equipment)
-  - Active fermentation data and ML predictions
-  - Ambient conditions and temperature control status
-
-- **Cross-Thread Memory** - Search and recall information from previous conversations
-  - Ask about recipes discussed in other chats
-  - Reference past fermentation advice
-  - The assistant can search thread titles and message content
-
-- **Web Access** - Fetch brewing resources from the web
-  - Look up specific brewing articles or documentation
-  - Access recipe information from URLs you provide
-
-- **Chat Management**
-  - Rename conversation threads when topics shift
-  - Persistent conversation history with sidebar navigation
-  - Create new chats without losing previous conversations
-
-### Configuration
-
-Configure the assistant in **System Settings** → **AI Assistant**:
-
-1. **Provider** - Select your LLM provider (OpenAI, Anthropic, Ollama, etc.)
-2. **API Key** - Enter your API key (stored securely in the database)
-3. **Model** - Choose the model to use (e.g., gpt-4o, claude-sonnet-4-20250514)
-
-**Environment Variables** (alternative to UI configuration):
-- API keys can also be set via environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.)
-- The UI will detect and indicate when an env var key is being used
-- Keys entered in the UI override environment variables
-
-For **Ollama** (local/self-hosted):
-- Install Ollama on your system: https://ollama.ai
-- Pull a model: `ollama pull llama3.2`
-- Select "Ollama" as provider in settings (no API key required)
-
-The assistant uses LiteLLM for provider abstraction, supporting OpenAI, Anthropic, Ollama, Azure, and other backends.
-
-### Available Tools
-
-| Tool | Description |
-|------|-------------|
-| `search_yeast` | Search yeast strains by name, producer, type, attenuation range |
-| `search_styles` | Search BJCP beer styles with vital statistics |
-| `search_hop_varieties` | Search hop varieties by name, purpose, alpha acid |
-| `search_fermentables` | Search grains, sugars, and extracts |
-| `search_inventory_hops` | Check hop inventory levels |
-| `search_inventory_yeast` | Check yeast inventory with expiration |
-| `get_equipment` | Get your brewing equipment profiles |
-| `list_fermentations` | List active and recent fermentations |
-| `get_fermentation_status` | Get detailed status of a specific batch |
-| `get_fermentation_history` | Get historical readings and ML predictions |
-| `get_ambient_conditions` | Get current temperature and humidity |
-| `save_recipe` | Save a recipe to your library |
-| `fetch_url` | Fetch and read content from a URL |
-| `rename_chat` | Rename the current conversation thread |
-| `search_threads` | Search previous conversations for recipes and discussions |
-
-## API Endpoints
-
-### Devices & Sensors
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/devices` | GET/POST | List or register devices |
-| `/api/devices/{id}` | GET/PUT/DELETE | Device management |
-| `/api/devices/{id}/calibration` | GET/PUT | Device calibration data |
-| `/api/tilts` | GET | List all detected Tilts |
-| `/api/tilts/{id}` | GET/PUT | Get or update Tilt |
-| `/api/tilts/{id}/readings` | GET | Historical readings |
-| `/api/tilts/{id}/calibration` | GET/POST | Calibration points |
-
-### Data Ingestion
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/ingest/generic` | POST | Auto-detect device format |
-| `/api/ingest/ispindel` | POST | iSpindel HTTP endpoint |
-| `/api/ingest/gravitymon` | POST | GravityMon HTTP endpoint |
-
-### Yeast Library
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/yeast` | GET | List yeast strains (supports filtering) |
-| `/api/yeast/{id}` | GET | Get yeast strain details |
-| `/api/yeast/producers` | GET | List all yeast producers |
-| `/api/yeast/refresh` | POST | Refresh yeast database from seed file |
-
-**Query Parameters for `/api/yeast`:**
-- `search` - Full-text search on name and producer
-- `producer` - Filter by producer name
-- `type` - Filter by type (ale, lager, wild, hybrid)
-- `form` - Filter by form (dry, liquid)
-- `flocculation` - Filter by flocculation level
-- `limit` - Max results (default: 100)
-- `offset` - Pagination offset
-
-### Batches & Recipes
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/batches` | GET/POST | List or create batches |
-| `/api/batches/active` | GET | List active batches |
-| `/api/batches/completed` | GET | List completed batches |
-| `/api/batches/{id}` | GET/PUT | Get or update batch |
-| `/api/batches/{id}/progress` | GET | Detailed fermentation progress |
-| `/api/batches/{id}/delete` | POST | Soft or hard delete batch |
-| `/api/batches/{id}/restore` | POST | Restore soft-deleted batch |
-| `/api/recipes` | GET/POST | List or create recipes (BeerJSON schema) |
-| `/api/recipes/{id}` | GET/PUT/DELETE | Recipe with full ingredients (BeerJSON) |
-| `/api/recipes/import` | POST | Import BeerXML, BeerJSON, Brewfather JSON, or native BrewSignal (.brewsignal). Optional `?source_format=` to skip auto-detection. |
-| `/api/recipes/calculate` | POST | Work out OG/FG/ABV/IBU/colour for ingredients that are not saved yet |
-
-**Recipe Fields (BeerJSON 1.0):**
-- Calculated (server, on every read, never stored): the `calculated` block with `og`, `fg`, `abv`, `ibu`, `srm`, colour and the list of assumptions made
-- Declared targets (from an import or typed in; never overwritten): `target_og`, `target_fg`, `target_abv`, `target_ibu`, `target_srm`
-- Batches snapshot `expected_og/fg/abv/ibu/srm` from the recipe when they start fermenting and keep them after; planning and brewing batches read the recipe live
-- Core: `batch_size_liters`
-- Timing: `boil_time_minutes`, `boil_size_l`, `efficiency_percent`, `carbonation_vols`
-- Extensions: `format_extensions` (preserves BeerXML/Brewfather metadata)
-- Relationships: fermentables, hops, cultures (yeasts), miscs, water profiles, mash steps, fermentation steps
-
-### Temperature Control
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/control/status` | GET | Global temperature control status (deprecated) |
-| `/api/control/batch/{id}/status` | GET | Temperature control status for specific batch |
-| `/api/control/override` | POST | Set manual heater/cooler override (requires batch_id and device_type) |
-| `/api/control/heater-entities` | GET | List available HA heater entities |
-| `/api/control/cooler-entities` | GET | List available HA cooler entities |
-
-### Data Maintenance
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/maintenance/orphaned-data` | GET | Detect orphaned readings |
-| `/api/maintenance/cleanup-readings` | POST | Preview/execute orphaned reading cleanup |
-
-### System & Config
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/api/config` | GET/PATCH | Application settings (smoothing, units, etc.) |
-| `/api/system/info` | GET | System information |
-| `/api/ambient` | GET | Ambient temp/humidity from HA |
-| `/api/alerts` | GET | Weather forecast and alerts |
-| `/ws` | WebSocket | Real-time readings |
-| `/log.csv` | GET | Export all data as CSV |
-
-### Interactive API Documentation
-
-Full API documentation with request/response examples available at:
-- Local: `http://localhost:8080/docs`
-- Raspberry Pi: `http://<raspberry-pi-ip>:8080/docs`
-
-## iSpindel/GravityMon Setup
-
-Configure your iSpindel or GravityMon to POST to:
-
-```
-http://<raspberry-pi-ip>:8080/api/ingest/ispindel
-```
-
-The server auto-detects GravityMon extended format. Readings appear on the dashboard alongside Tilt devices.
-
-## BeerXML Import
-
-Import a BeerXML file to auto-populate recipe targets and link batches:
-
-```bash
-curl -X POST "http://<raspberry-pi-ip>:8080/api/recipes/import" \
-  -F "file=@/path/to/recipe.xml"
-```
-
-Imports include:
-- Recipe metadata (name, brewer, style, etc.)
-- Fermentables with weights and colors
-- Hops with timing and alpha acids
-- Yeast strains and attenuation
-- BJCP style guidelines (OG, FG, ABV, IBU ranges)
-
-## Calibration
-
-Add calibration points to correct SG and temperature readings:
-
-1. Take a reference reading with a hydrometer/thermometer
-2. Note the raw value shown in BrewSignal
-3. Add a calibration point: raw value → actual value
-4. The system uses linear interpolation (Tilt) or polynomial fitting (iSpindel/GravityMon) between points
+Recipes use BeerJSON 1.0. `POST /api/recipes/calculate` works out the stats for ingredients that are not saved yet. The BrewSignal v2 format is described in [docs/recipe-format-v2-design.md](docs/recipe-format-v2-design.md).
 
 ## Development
 
 ```bash
 # Backend (FastAPI)
-cd brewsignal
-pip install -e ".[dev]"
-uvicorn backend.main:app --reload
+uv sync --locked --extra dev
+uv run uvicorn backend.main:app --reload --host 0.0.0.0 --port 8080
 
-# Frontend (Svelte)
+# Frontend (SvelteKit)
 cd frontend
 npm install
 npm run dev
 ```
 
-### Building Frontend
+Build the frontend for the Pi (outputs to `backend/static/`):
 
 ```bash
 cd frontend
-npm run build:pi  # Outputs to backend/static/ for local Pi deployment
+npm run build:pi
 ```
 
 ## Tech Stack
 
-- **Backend**: FastAPI, SQLAlchemy 2.0 (async), SQLite, Bleak (BLE)
-- **Frontend**: SvelteKit 2.x, Svelte 5, TailwindCSS v4, uPlot
-- **Deployment**: Systemd, uvicorn
+- **Backend**: FastAPI, SQLAlchemy 2.0 (async), SQLite, Bleak (BLE), Pydantic AI
+- **Frontend**: SvelteKit 2, Svelte 5, Tailwind CSS v4, uPlot, Vercel AI SDK
+- **Deployment**: systemd, uvicorn
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for detailed version history.
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
@@ -583,7 +245,8 @@ MIT
 
 ## Acknowledgments
 
-- [Tilt Hydrometer](https://tilthydrometer.com/) for the awesome hardware
+- [Tilt Hydrometer](https://tilthydrometer.com/) for the hardware
 - [TiltPi](https://github.com/baronbrew/TiltPi) for inspiration
 - [iSpindel](https://www.ispindel.de/) for the open-source WiFi hydrometer
 - [GravityMon](https://github.com/mp-se/gravitymon) for extended iSpindel firmware
+- [Beer Maverick](https://beermaverick.com/yeasts/) for yeast strain data

@@ -61,7 +61,7 @@ You have access to tools to search the BrewSignal database:
 - **save_recipe**: Save a NEW recipe from a complete v2 document (creates a new recipe_id). The user approves it in the app
 - **update_recipe**: Edit an EXISTING recipe with a JSON Patch (only the changes). The user approves it in the app
 - **review_recipe**: THE recipe review tool. One call returns BOTH the friendly BJCP-judge written review AND the numeric compliance block (in/out of range + style_fit_score 0-10 + suggestions). Use for any "review" / "style review" / "critique" / "check this" request.
-- **review_recipe_style**: ADVANCED, rarely needed. Numeric-only compliance against a different BJCP style (pass style_id) or with auto_fix=true. For default "review" requests use review_recipe instead.
+- **review_recipe_style**: ADVANCED, rarely needed. Numeric-only compliance against a different BJCP style (pass style_id). Read-only; apply changes via update_recipe. For default "review" requests use review_recipe instead.
 
 ### Long-Term Memory & Conversation History
 - **list_recent_threads**: Browse recent conversations - shows titles, dates, and message previews

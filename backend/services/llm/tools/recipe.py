@@ -808,13 +808,14 @@ async def review_recipe_style(
     db: AsyncSession,
     recipe_id: int,
     style_id: Optional[str] = None,
-    auto_fix: bool = False,
     user_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Review a recipe against BJCP style guidelines.
 
     Compares the recipe's stats (OG, FG, ABV, IBU, SRM) against the target style's
     ranges and returns a detailed compliance analysis with suggestions.
+    Read-only: never modifies the recipe (edits go through update_recipe, which
+    requires user approval).
     """
     # Fetch recipe with all ingredients and ownership check
     stmt = select(Recipe).options(
@@ -851,10 +852,6 @@ async def review_recipe_style(
         }
 
     compliance_block = _compute_style_compliance(recipe, target_style)
-    current_stats = compliance_block["current_stats"]
-    compliance = compliance_block["compliance"]
-    issues = compliance_block["issues"]
-
     response = {
         "recipe_id": recipe.id,
         "recipe_name": recipe.name,
@@ -866,44 +863,5 @@ async def review_recipe_style(
         },
         **compliance_block,
     }
-
-    # Auto-fix if requested (limited scope - just update batch size for OG issues)
-    if auto_fix and issues and current_stats is not None:
-        fixes_applied = []
-
-        # Fix OG by adjusting batch size (simplest fix)
-        if compliance["og"]["status"] == "below" and target_style.og_min:
-            # Calculate required batch size reduction
-            target_og = (target_style.og_min + target_style.og_max) / 2
-            current_og = current_stats["og"]
-            if current_og > 1.0:
-                # ratio of gravity points
-                ratio = (target_og - 1) / (current_og - 1)
-                new_batch_size = round(recipe.batch_size_liters / ratio, 1)
-                if 10 <= new_batch_size <= 50:  # Reasonable range
-                    recipe.batch_size_liters = new_batch_size
-                    fixes_applied.append(f"Reduced batch size to {new_batch_size}L to target OG {target_og:.3f}")
-
-        elif compliance["og"]["status"] == "above" and target_style.og_max:
-            target_og = (target_style.og_min + target_style.og_max) / 2
-            current_og = current_stats["og"]
-            if current_og > 1.0:
-                ratio = (target_og - 1) / (current_og - 1)
-                new_batch_size = round(recipe.batch_size_liters / ratio, 1)
-                if 10 <= new_batch_size <= 50:
-                    recipe.batch_size_liters = new_batch_size
-                    fixes_applied.append(f"Increased batch size to {new_batch_size}L to target OG {target_og:.3f}")
-
-        if fixes_applied:
-            # Recalculate stats after fixes
-            new_stats = _stats_dict(recipe)
-            await db.commit()
-
-            response["auto_fix_applied"] = True
-            response["fixes_applied"] = fixes_applied
-            response["updated_stats"] = new_stats
-        else:
-            response["auto_fix_applied"] = False
-            response["auto_fix_note"] = "Auto-fix could not resolve issues automatically. Manual adjustment recommended."
 
     return response

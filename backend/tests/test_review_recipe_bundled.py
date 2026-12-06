@@ -188,13 +188,12 @@ class TestNoFermentablesStyleReview:
         await test_db.refresh(recipe)
 
         result = await review_recipe_style(
-            db=test_db, recipe_id=recipe.id, auto_fix=True, user_id="test-user"
+            db=test_db, recipe_id=recipe.id, user_id="test-user"
         )
         assert result["issues"] == []
         assert result["overall_status"] == "stats_unavailable"
         assert result["current_stats"] is None
         assert all(c["status"] == "unavailable" for c in result["compliance"].values())
-        assert not result.get("auto_fix_applied")
 
         await test_db.refresh(recipe)
         assert (recipe.target_og, recipe.target_fg, recipe.target_abv, recipe.target_ibu, recipe.target_srm) == (1.052, 1.012, 5.2, 38, 7)
@@ -258,3 +257,32 @@ class TestNoFermentablesStyleReview:
             ).where(Recipe.id == recipe.id)
         )).scalar_one()
         assert saved.fingerprint == recipe_reviews.fingerprint(_export(fresh))
+
+
+class TestReviewRecipeStyleReadOnly:
+    @pytest.mark.asyncio
+    async def test_never_writes_recipe_even_if_auto_fix_sent(
+        self, test_db: AsyncSession, apa_style: Style
+    ):
+        from backend.services.llm.tools import execute_tool
+        from backend.services.llm.tools.recipe import review_recipe_style
+
+        recipe = Recipe(
+            name="Strong", type="all-grain", style_id=apa_style.id,
+            batch_size_liters=20, user_id="test-user",
+        )
+        recipe.fermentables.append(
+            RecipeFermentable(name="Pale", amount_kg=12.0, color_srm=3, yield_percent=80)
+        )
+        test_db.add(recipe)
+        await test_db.commit()
+        await test_db.refresh(recipe)
+
+        import inspect
+        assert "auto_fix" not in inspect.signature(review_recipe_style).parameters
+        test_db.commit = AsyncMock(side_effect=AssertionError("commit called"))
+        await execute_tool(
+            test_db, "review_recipe_style", {"recipe_id": recipe.id, "auto_fix": True}, user_id="test-user"
+        )
+        await test_db.refresh(recipe)
+        assert recipe.batch_size_liters == 20

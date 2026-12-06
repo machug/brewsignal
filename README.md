@@ -109,7 +109,7 @@ To use the assistant, open **System** → **AI Brewing Assistant** and add an AP
 
 Open **System** → **AI Brewing Assistant** and turn on **Enable AI Assistant**:
 
-1. **Provider** - OpenRouter, OpenAI, Google AI, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. The assistant needs a model that can call tools on every message; the small local models in the Ollama list cannot, so use a hosted provider for the assistant.
+1. **Provider** - OpenRouter, OpenAI, Google AI, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. The assistant needs a model that can call tools on every message. The Ollama list offers only models that can (default `qwen2.5:3b`); run `ollama pull qwen2.5:3b` on the Ollama machine before the first chat.
 2. **API Key** - stored in the database. `GET /api/config` returns it masked.
 3. **Model** - the OpenRouter list comes from its live catalogue.
 4. **Web search API key (Tavily)** (optional) - turns on web search for beer cloning.

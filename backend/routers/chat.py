@@ -532,7 +532,11 @@ async def summarize_title(thread_id: str) -> Optional[str]:
                 logger.info("Summarizing chat %s title with the local lite LLM", thread_id)
             elif config.is_configured():
                 provider = config._provider_str()
-                name = FAST_TITLE_MODELS.get(provider) or config.model
+                if provider in ("local", "hailo"):
+                    # self-hosted: use the model the user pulled, not a second one
+                    name = (config.model or "").strip() or DEFAULT_MODELS[LLMProvider(provider)]
+                else:
+                    name = FAST_TITLE_MODELS.get(provider) or config.model
                 if provider == "openrouter":
                     name = await resolve_openrouter_model(name)
                 model = build_model(config, name)

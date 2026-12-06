@@ -611,6 +611,48 @@ def _enable_rls_on_app_tables(conn):
         conn.execute(text(f'ALTER TABLE "{schema}"."{table.name}" ENABLE ROW LEVEL SECURITY'))
 
 
+_REMOVED_LOCAL_MODELS = (
+    "smollm2:360m", "smollm2:135m", "smollm2:1.7b", "gemma2:2b", "phi3:mini", "llama3:8b",
+)
+
+
+def _migrate_reset_removed_local_ai_model(conn) -> None:
+    """Reset a saved local Ollama model that cannot call tools to the default (tilt_ui-4qa0).
+
+    Idempotent: only touches ai_model when ai_provider is local and the
+    model is one of the removed ids; "" selects DEFAULT_MODELS[LOCAL].
+    """
+    import json
+    import logging
+    from sqlalchemy import inspect, text
+
+    from .services.llm.config import DEFAULT_MODELS, LLMProvider
+
+    if not inspect(conn).has_table("config"):
+        return
+    rows = dict(conn.execute(text(
+        "SELECT key, value FROM config WHERE key IN ('ai_provider', 'ai_model')"
+    )).fetchall())
+
+    def val(key):
+        try:
+            return json.loads(rows[key])
+        except (KeyError, TypeError, ValueError):
+            return rows.get(key)
+
+    # same fallback as get_llm_config(): missing, null or unknown provider means local
+    provider = val("ai_provider")
+    if not isinstance(provider, str) or provider not in {p.value for p in LLMProvider}:
+        provider = "local"
+    model = val("ai_model")
+    if provider == "local" and isinstance(model, str) and model.strip() in _REMOVED_LOCAL_MODELS:
+        conn.execute(text("UPDATE config SET value = :v WHERE key = 'ai_model'"), {"v": json.dumps("")})
+        logging.getLogger(__name__).warning(
+            "Local AI model %r cannot call tools; reset to the default %s. Run: ollama pull %s",
+            model.strip(), DEFAULT_MODELS[LLMProvider.LOCAL], DEFAULT_MODELS[LLMProvider.LOCAL],
+        )
+
+
 async def init_db():
     """Initialize database with migrations.
 
@@ -643,6 +685,7 @@ async def init_db():
             await conn.run_sync(_migrate_legacy_chat_threads)
             await conn.run_sync(_migrate_global_control_config_to_celsius)
             await conn.run_sync(_migrate_reset_anthropic_provider)
+            await conn.run_sync(_migrate_reset_removed_local_ai_model)
         # create_all adds missing TABLES but not missing COLUMNS. Supabase's
         # schema drifts behind the models because its migrations are applied by
         # hand; reconcile additive column drift so full-model SELECTs don't hit
@@ -740,6 +783,7 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(_migrate_global_control_config_to_celsius)
         await conn.run_sync(_migrate_misc_null_unit_to_grams)
+        await conn.run_sync(_migrate_reset_removed_local_ai_model)
 
     async with engine.begin() as conn:
         # Step 4: Data migrations

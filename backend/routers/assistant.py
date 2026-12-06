@@ -197,12 +197,10 @@ async def get_models(provider: str) -> ModelsResponse:
             {"id": "gemma2:2b", "name": "Gemma 2 2B", "description": "Google's efficient model"},
         ],
         "local": [
-            {"id": "smollm2:360m", "name": "SmolLM2 360M", "description": "Very fast, minimal resources"},
-            {"id": "smollm2:135m", "name": "SmolLM2 135M", "description": "Fastest, tiny model"},
-            {"id": "smollm2:1.7b", "name": "SmolLM2 1.7B", "description": "Better quality, still fast"},
-            {"id": "gemma2:2b", "name": "Gemma 2 2B", "description": "Good quality"},
-            {"id": "phi3:mini", "name": "Phi-3 Mini (3.8B)", "description": "High quality"},
-            {"id": "llama3:8b", "name": "Llama 3 8B", "description": "Best quality, needs GPU"},
+            {"id": "qwen2.5:3b", "name": "Qwen 2.5 3B", "description": "Tool calling, small server or fast Pi 5"},
+            {"id": "llama3.2:3b", "name": "Llama 3.2 3B", "description": "Tool calling, similar size"},
+            {"id": "qwen2.5:7b", "name": "Qwen 2.5 7B", "description": "Better tool use, needs ~8GB RAM"},
+            {"id": "llama3.1:8b", "name": "Llama 3.1 8B", "description": "Best quality, needs ~8GB RAM or GPU"},
         ],
         "openai": [
             {"id": "gpt-4o", "name": "GPT-4o", "description": "Most capable, multimodal"},

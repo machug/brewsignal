@@ -28,9 +28,20 @@ router = APIRouter(prefix="/api/system", tags=["system"])
 TIMEDATECTL_PATH = "/usr/bin/timedatectl"
 SUDO_PATH = "/usr/bin/sudo"
 
-# Read version from VERSION file
-_version_file = Path(__file__).parent.parent.parent / "VERSION"
-VERSION = _version_file.read_text().strip() if _version_file.exists() else "0.0.0"
+def _read_version(path: Path) -> str:
+    """Version from the VERSION file; "0.0.0" if missing, blank or unreadable."""
+    try:
+        version = path.read_text(encoding="utf-8").lstrip("\ufeff").strip()
+        if not version:
+            logger.warning("%s is blank; reporting version 0.0.0", path)
+            return "0.0.0"
+        return version
+    except (OSError, UnicodeDecodeError) as e:
+        logger.warning("Cannot read %s (%s); reporting version 0.0.0", path, e)
+        return "0.0.0"
+
+
+VERSION = _read_version(Path(__file__).parent.parent.parent / "VERSION")
 
 
 class GPUInfo(BaseModel):

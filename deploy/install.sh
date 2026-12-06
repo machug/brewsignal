@@ -57,6 +57,27 @@ systemctl start bluetooth
 
 # Find the source tree (script is run from project root or deploy dir).
 # Check it before the service is stopped, so a bad tree leaves it running.
+# VERSION must be UTF-8 and not blank (same rule as backend/routers/system.py).
+# Prints the reason to stderr on failure.
+version_ok() {
+    python3 -c '
+import os, sys
+p = sys.argv[1]
+if not os.path.exists(p):
+    sys.exit(p + ": VERSION is missing")
+if not os.path.isfile(p):
+    sys.exit(p + ": VERSION is not a regular file")
+try:
+    text = open(p, encoding="utf-8").read()
+except UnicodeDecodeError:
+    sys.exit(p + ": VERSION is not valid UTF-8")
+except OSError as e:
+    sys.exit(p + ": cannot read VERSION (" + str(e) + ")")
+if not text.lstrip("\ufeff").strip():
+    sys.exit(p + ": VERSION is blank")
+' "$1"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 if [ -d "$PROJECT_DIR/backend" ]; then
@@ -66,6 +87,11 @@ if [ -d "$PROJECT_DIR/backend" ]; then
             exit 1
         fi
     done
+    # (the git-fetch path below gets VERSION with the code it checks out)
+    if ! version_ok "$PROJECT_DIR/VERSION"; then
+        echo -e "${RED}Cannot install: fix $PROJECT_DIR/VERSION first.${NC}"
+        exit 1
+    fi
 fi
 
 # Stop existing service if running
@@ -86,7 +112,7 @@ elif [ -d "$PROJECT_DIR/backend" ]; then
     echo "Installing from local project..."
     cp -r "$PROJECT_DIR/backend" "$INSTALL_DIR/"
     cp -r "$PROJECT_DIR/frontend" "$INSTALL_DIR/" 2>/dev/null || true
-    cp "$PROJECT_DIR/pyproject.toml" "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/"
+    cp "$PROJECT_DIR/pyproject.toml" "$PROJECT_DIR/uv.lock" "$PROJECT_DIR/VERSION" "$INSTALL_DIR/"
 else
     echo "Fetching from repository..."
     # Check out in place, never delete the folder: data/ (gitignored) holds

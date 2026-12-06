@@ -272,7 +272,7 @@ class TestReviewRecipeStyleReadOnly:
             batch_size_liters=20, user_id="test-user",
         )
         recipe.fermentables.append(
-            RecipeFermentable(name="Pale", amount_kg=12.0, color_srm=3, yield_percent=80)
+            RecipeFermentable(name="Pale", amount_kg=8.0, color_srm=3, yield_percent=80)
         )
         test_db.add(recipe)
         await test_db.commit()
@@ -281,8 +281,12 @@ class TestReviewRecipeStyleReadOnly:
         import inspect
         assert "auto_fix" not in inspect.signature(review_recipe_style).parameters
         test_db.commit = AsyncMock(side_effect=AssertionError("commit called"))
-        await execute_tool(
+        result = await execute_tool(
             test_db, "review_recipe_style", {"recipe_id": recipe.id, "auto_fix": True}, user_id="test-user"
         )
+        assert "error" not in result
+        assert result["overall_status"] == "needs_adjustment"
+        assert result["auto_fix_applied"] is False
+        assert not test_db.dirty
         await test_db.refresh(recipe)
         assert recipe.batch_size_liters == 20

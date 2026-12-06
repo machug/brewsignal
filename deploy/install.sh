@@ -36,14 +36,53 @@ if ! grep -q "Raspberry Pi\|BCM" /proc/cpuinfo 2>/dev/null; then
     fi
 fi
 
+# Frontend build needs Node ^22.12 or >=24 with npm >= 8 (vite 7 and the ai SDK
+# need >=22.12, and engine-strict npm rejects Node 23). Raspberry Pi OS Bookworm
+# ships Node 18, so this script does not install Node: it checks and stops here,
+# before it changes anything. Inline (not sourced) so the script works standalone.
+node_ok() {
+    local v n
+    v="$(node --version 2>/dev/null)" || return 1
+    [[ "$v" =~ ^v([0-9]+)\.([0-9]+)\.[0-9]+$ ]] || return 1
+    local major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]}))
+    (( (major == 22 && minor >= 12) || major >= 24 )) || return 1
+    n="$(npm --version 2>/dev/null)" || return 1
+    [[ "$n" =~ ^([0-9]+)\.[0-9]+\.[0-9]+$ ]] || return 1
+    (( 10#${BASH_REMATCH[1]} >= 8 ))
+}
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+
+# The frontend is built unless a local tree without frontend/ is installed
+# over an install that has none either.
+needs_node() {
+    [ ! -d "$PROJECT_DIR/backend" ] || [ -d "$PROJECT_DIR/frontend" ] || [ -d "$FRONTEND_DIR" ]
+}
+
+tool_version() {
+    local path
+    path="$(command -v "$1")" || { echo "not found"; return 0; }
+    printf '%s (%s)\n' "$("$1" --version 2>/dev/null || echo "'$1 --version' failed")" "$path"
+}
+
+if needs_node && ! node_ok; then
+    echo -e "${RED}Node.js 22.12+ (or 24+) with npm 8+ is required to build the frontend.${NC}"
+    printf '  node: %s\n' "$(tool_version node)"
+    printf '  npm:  %s\n' "$(tool_version npm)"
+    echo -e "${RED}Nothing was changed.${NC}"
+    echo "Install Node.js 22 with npm, then run this script again."
+    echo "Remove the Raspberry Pi OS nodejs package first if it is installed."
+    echo "Install steps: https://github.com/nodesource/distributions"
+    exit 1
+fi
+
 echo -e "\n${GREEN}[1/9] Installing system dependencies...${NC}"
 apt-get update
 apt-get install -y \
     python3 \
     python3-pip \
     python3-venv \
-    nodejs \
-    npm \
     bluetooth \
     bluez \
     libbluetooth-dev \
@@ -78,8 +117,6 @@ if not text.replace("\ufeff", "").strip():
 ' "$1"
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 if [ -d "$PROJECT_DIR/backend" ]; then
     for f in pyproject.toml uv.lock deploy/brewsignal.service; do
         if [ ! -f "$PROJECT_DIR/$f" ]; then
@@ -151,15 +188,11 @@ deactivate
 # Build frontend assets
 echo -e "\n${GREEN}[5/9] Building frontend assets...${NC}"
 if [ -d "$FRONTEND_DIR" ]; then
-    if ! command -v npm >/dev/null 2>&1; then
-        echo -e "${YELLOW}npm is not installed; skipping frontend build. Make sure backend/static has prebuilt assets.${NC}"
-    else
-        cd "$FRONTEND_DIR"
-        rm -rf node_modules
-        npm ci
-        npm run build:pi
-        cd "$INSTALL_DIR"
-    fi
+    cd "$FRONTEND_DIR"
+    rm -rf node_modules
+    npm ci
+    npm run build:pi
+    cd "$INSTALL_DIR"
 else
     echo "Frontend source not found; assuming prebuilt assets exist in backend/static."
 fi

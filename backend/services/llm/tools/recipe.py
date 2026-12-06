@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from backend.config import get_settings
 from backend.models import Recipe, Style
+from backend.services.llm.model import UnsupportedProvider, openai_base_url
 from backend.services.llm.service import LLMService
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
@@ -713,6 +714,11 @@ async def review_recipe(
     from backend.routers.assistant import get_llm_config
 
     service = LLMService(await get_llm_config(db))
+    if service.config.enabled:
+        try:
+            openai_base_url(service.config)
+        except UnsupportedProvider as e:
+            return {"error": str(e)}
     if not service.config.is_configured():
         return {"error": "AI assistant is not configured. Enable it in Settings."}
 

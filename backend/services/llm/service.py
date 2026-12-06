@@ -19,7 +19,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters
 
 from backend.services.llm.config import DEFAULT_BASE_URLS, LLMConfig, LLMProvider
-from backend.services.llm.model import build_model, model_settings
+from backend.services.llm.model import UnsupportedProvider, build_model, openai_base_url, model_settings
 
 logger = logging.getLogger(__name__)
 
@@ -267,7 +267,12 @@ class LLMService:
         if not self.config.enabled:
             return {"success": False, "error": "LLM is disabled"}
 
-        if self.config.requires_api_key and not self.config.api_key:
+        try:
+            openai_base_url(self.config)  # raises UnsupportedProvider (e.g. saved "anthropic")
+        except UnsupportedProvider as e:
+            return {"success": False, "error": str(e)}
+
+        if self.config.requires_api_key and not self.config.has_any_api_key:
             return {"success": False, "error": "API key is required but not set"}
 
         try:
@@ -295,9 +300,15 @@ class LLMService:
         else:
             provider_str = str(provider) if provider else None
 
+        try:
+            openai_base_url(self.config)
+            supported = True
+        except UnsupportedProvider:
+            supported = False
+
         return {
             "enabled": self.config.enabled,
-            "configured": self.config.is_configured(),
+            "configured": self.config.is_configured() and supported,
             "provider": provider_str,
             "model": self.config.effective_model if self.config.enabled else None,
             "requires_api_key": self.config.requires_api_key,

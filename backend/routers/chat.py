@@ -59,6 +59,7 @@ from backend.services.llm.model import (
     _ollama_model,
     build_model,
     model_settings,
+    openai_base_url,
 )
 from backend.services.llm.model import FAST_MODELS
 from backend.services.llm.openrouter import resolve_openrouter_model
@@ -635,12 +636,14 @@ async def run_chat(
         raise HTTPException(status_code=422, detail="Body needs `id` and `message`")
 
     config = await get_llm_config(db)
-    if not config.is_configured():
-        raise HTTPException(status_code=400, detail="AI assistant is not configured. Enable it in Settings.")
     try:
+        if config.enabled:
+            openai_base_url(config)  # unsupported provider is a clearer 400 than "not configured"
+        if not config.is_configured():
+            raise HTTPException(status_code=400, detail="AI assistant is not configured. Enable it in Settings.")
         model = build_model(config)
-    except UnsupportedProvider:
-        raise HTTPException(status_code=400, detail=f"Provider '{config._provider_str()}' is not supported by chat.")
+    except UnsupportedProvider as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     run_input: dict[str, Any] = {
         "id": thread_id, "trigger": body.get("trigger") or "submit-message", "messages": [message],

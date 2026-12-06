@@ -178,6 +178,36 @@ def _migrate_global_control_config_to_celsius(conn) -> None:
         print(f"Migration: global control config F->C {updates}")
 
 
+def _migrate_reset_anthropic_provider(conn) -> None:
+    """Move a saved ai_provider "anthropic" to OpenRouter (tilt_ui-dv0f).
+
+    Direct Anthropic was dropped with LiteLLM. An Anthropic key is not valid on
+    OpenRouter, so the stored key and model are cleared. Idempotent.
+    """
+    import json
+    import logging
+    from sqlalchemy import inspect, text
+
+    if not inspect(conn).has_table("config"):
+        return
+    row = conn.execute(text("SELECT value FROM config WHERE key = 'ai_provider'")).fetchone()
+    if row is None:
+        return
+    try:
+        provider = json.loads(row[0])
+    except (TypeError, ValueError):
+        provider = row[0]  # unquoted value, as get_llm_config tolerates
+    if provider != "anthropic":
+        return
+    for key, value in (("ai_provider", "openrouter"), ("ai_model", ""), ("ai_api_key", "")):
+        updated = conn.execute(text("UPDATE config SET value = :v WHERE key = :k"), {"v": json.dumps(value), "k": key})
+        if not updated.rowcount:
+            conn.execute(text("INSERT INTO config (key, value) VALUES (:k, :v)"), {"k": key, "v": json.dumps(value)})
+    logging.getLogger(__name__).warning(
+        "AI provider 'anthropic' is no longer supported; switched to OpenRouter. Re-enter an OpenRouter API key."
+    )
+
+
 async def _migrate_temps_fahrenheit_to_celsius(engine):
     """Convert all temperature data from Fahrenheit to Celsius.
 
@@ -612,6 +642,7 @@ async def init_db():
             await conn.run_sync(_enable_rls_on_app_tables)
             await conn.run_sync(_migrate_legacy_chat_threads)
             await conn.run_sync(_migrate_global_control_config_to_celsius)
+            await conn.run_sync(_migrate_reset_anthropic_provider)
         # create_all adds missing TABLES but not missing COLUMNS. Supabase's
         # schema drifts behind the models because its migrations are applied by
         # hand; reconcile additive column drift so full-model SELECTs don't hit
@@ -680,6 +711,7 @@ async def init_db():
         await conn.run_sync(_migrate_add_rest_rule_columns)  # Automatic diacetyl rest rule (tilt_ui-ml8e)
         await conn.run_sync(_migrate_add_dry_hop_columns)  # Dry hop reminder (tilt_ui-n1w7)
         await conn.run_sync(_migrate_add_batch_expected_columns)  # tilt_ui-4x2f.3
+        await conn.run_sync(_migrate_reset_anthropic_provider)  # tilt_ui-dv0f
 
         # Add readings_paused column to batches
         from backend.migrations.add_readings_paused import migrate_add_readings_paused

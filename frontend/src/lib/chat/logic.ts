@@ -208,3 +208,26 @@ export function newChatId(): string {
 	const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 	return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
+
+export const GENERIC_CHAT_ERROR = 'The assistant hit an error. Try again.';
+
+/** Chat 4xx replies are {"detail": "..."}: show that text, else the generic message.
+ * Detail shows only when error.statusCode is a 4xx. */
+export function chatErrorText(error: (Error & { statusCode?: number }) | undefined): string {
+	const status = error?.statusCode;
+	if (typeof status !== 'number' || status < 400 || status > 499) return GENERIC_CHAT_ERROR;
+	try {
+		const d = JSON.parse(error?.message ?? '')?.detail;
+		if (typeof d === 'string' && d.trim()) return d;
+	} catch {
+		/* not JSON */
+	}
+	return GENERIC_CHAT_ERROR;
+}
+
+/** fetch for the chat transport: a non-OK reply throws an Error carrying statusCode, so chatErrorText can tell 4xx from the rest. */
+export async function chatFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+	const res = await fetch(input, init);
+	if (!res.ok) throw Object.assign(new Error(await res.text()), { statusCode: res.status });
+	return res;
+}

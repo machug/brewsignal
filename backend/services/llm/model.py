@@ -36,7 +36,12 @@ FAST_MODELS = {
 
 
 class UnsupportedProvider(Exception):
-    pass
+    def __init__(self, provider: str = ""):
+        super().__init__(
+            "Anthropic is not supported directly; choose OpenRouter for Claude models"
+            if provider == "anthropic"
+            else f"Provider '{provider}' is not supported"
+        )
 
 
 def _ollama_v1(base_url: str) -> str:

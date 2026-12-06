@@ -8,7 +8,7 @@
 	import { getAccessToken } from '$lib/supabase';
 	import { config } from '$lib/config';
 	import { configState } from '$lib/stores/config.svelte';
-	import { APPLY_TOOL, APPROVAL_TOOLS, buildChatRequest, isToolPart, liveStatus, newChatId, toolName, type ToolPart } from '$lib/chat/logic';
+	import { APPLY_TOOL, APPROVAL_TOOLS, buildChatRequest, chatErrorText, chatFetch, GENERIC_CHAT_ERROR, isToolPart, liveStatus, newChatId, toolName, type ToolPart } from '$lib/chat/logic';
 	import ChatShell from '$lib/components/chat/ChatShell.svelte';
 	import ChatComposer from '$lib/components/chat/ChatComposer.svelte';
 	import MessageTurn from '$lib/components/chat/MessageTurn.svelte';
@@ -59,6 +59,7 @@
 			messages,
 			transport: new DefaultChatTransport({
 				api: '/api/chat',
+				fetch: chatFetch,
 				headers: getAuthHeaders,
 				prepareSendMessagesRequest: ({ id, messages, trigger }) => ({
 					body: buildChatRequest({ id, messages, trigger, context: chatContext })
@@ -183,13 +184,8 @@
 	);
 	const approvalError = $derived.by(() => {
 		if (!chat?.error || !approvalPending) return '';
-		try {
-			const d = JSON.parse(chat.error.message)?.detail;
-			if (typeof d === 'string') return d;
-		} catch {
-			/* not JSON */
-		}
-		return 'The approval was rejected. It may have been used already.';
+		const text = chatErrorText(chat.error);
+		return text === GENERIC_CHAT_ERROR ? 'The approval was rejected. It may have been used already.' : text;
 	});
 	const awaitingApproval = $derived(
 		!!lastAssistant?.parts.some((p) => isToolPart(p) && APPROVAL_TOOLS.has(toolName(p)) && (p as unknown as ToolPart).state === 'approval-requested')
@@ -283,7 +279,7 @@
 
 	{#if chat?.error && !approvalError}
 		<div class="callout" role="alert">
-			<p>The assistant hit an error. Try again.</p>
+			<p>{chatErrorText(chat.error)}</p>
 			<div class="row"><button type="button" onclick={() => chat?.regenerate()}>Retry</button></div>
 		</div>
 	{/if}

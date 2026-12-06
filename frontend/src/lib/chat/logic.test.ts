@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { activitySummary, applyOutcome, liveStatus, plainToolError, buildChatRequest, formatGrams, newChatId, segmentParts, summarizeInput, toolLabel, type ToolPart } from './logic';
+import { activitySummary, applyOutcome, liveStatus, plainToolError, buildChatRequest, chatErrorText, formatGrams, newChatId, segmentParts, summarizeInput, toolLabel, type ToolPart } from './logic';
 
 describe('buildChatRequest', () => {
 	it('sends only id, newest message, trigger and context', () => {
@@ -139,5 +139,27 @@ describe('liveStatus', () => {
 	it('says Thinking while waiting for the model, nothing while text streams', () => {
 		expect(liveStatus([card, { type: 'step-start' }] as any)).toBe('Thinking…');
 		expect(liveStatus([card, { type: 'text', text: 'The fixes', state: 'streaming' }] as any)).toBeNull();
+	});
+});
+
+describe('chatErrorText', () => {
+	const generic = 'The assistant hit an error. Try again.';
+	const err = (message: string, statusCode?: number) => Object.assign(new Error(message), { statusCode });
+
+	it('shows detail from a JSON error body', () => {
+		expect(chatErrorText(err('{"detail":"Anthropic is not supported directly; choose OpenRouter for Claude models"}', 400))).toContain('choose OpenRouter');
+		expect(chatErrorText(err('{"detail":"nope"}', 400))).toBe('nope');
+	});
+	it('falls back to the generic text', () => {
+		expect(chatErrorText(undefined)).toBe(generic);
+		expect(chatErrorText(err('not json'))).toBe(generic);
+		expect(chatErrorText(err('{"detail":"   "}', 400))).toBe(generic);
+		expect(chatErrorText(err('{"detail":["x"]}', 400))).toBe(generic);
+		expect(chatErrorText(err('{"detail":{"a":1}}', 400))).toBe(generic);
+	});
+	it('ignores detail for an unknown or non-4xx status', () => {
+		expect(chatErrorText(err('{"detail":"x"}'))).toBe(generic);
+		expect(chatErrorText(err('{"detail":"secret trace"}', 500))).toBe(generic);
+		expect(chatErrorText(err('{"detail":"x"}', 302))).toBe(generic);
 	});
 });

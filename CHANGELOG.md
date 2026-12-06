@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Assistant style check no longer changes recipes by itself** (tilt_ui-ykan) - The `review_recipe_style` tool had an `auto_fix` option that resized a recipe's batch volume and saved it with no approval card. The option is gone. The tool only reads now; recipe changes always go through the approval card.
+
 ## [3.0.0] - 2026-11-22
 
 ### Breaking changes

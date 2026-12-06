@@ -1266,8 +1266,12 @@ async def execute_tool(
         return await review_recipe(db, user_id=user_id, **arguments)
     elif tool_name == "review_recipe_style":
         # auto_fix was removed (it edited recipes without approval); ignore it if a model still sends it.
-        auto_fix = arguments.pop("auto_fix", None)
-        result = await review_recipe_style(db, user_id=user_id, **arguments)
+        auto_fix = arguments.get("auto_fix")
+        if isinstance(auto_fix, str):
+            auto_fix = auto_fix.strip().lower() not in ("", "false", "0", "no")
+        result = await review_recipe_style(
+            db, user_id=user_id, **{k: v for k, v in arguments.items() if k != "auto_fix"}
+        )
         if auto_fix and isinstance(result, dict) and "error" not in result:
             result["auto_fix_applied"] = False
             result["auto_fix_note"] = (

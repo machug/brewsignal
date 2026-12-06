@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Assistant style check no longer changes recipes by itself** (tilt_ui-ykan) - The `review_recipe_style` tool had an `auto_fix` option that resized a recipe's batch volume and saved it with no approval card. The option is gone. The tool only reads now; recipe changes always go through the approval card.
 - **Version shows 0.0.0 after a fresh install** (tilt_ui-8b5g) - `deploy/install.sh` did not copy the `VERSION` file when installing from a local copy of the code, so System and `/api/system/info` reported 0.0.0. It now copies it, and it stops before the running service is touched if `VERSION` is missing, not UTF-8 or blank, saying which. The app now logs a warning when `VERSION` is missing, blank or unreadable.
+- **Fresh install no longer fails on Node 18** (tilt_ui-eusy) - `deploy/install.sh` no longer installs Debian's Node 18, which cannot build the frontend. It now checks for Node.js 22.12+ (or 24+) with npm 8+ before it changes anything. It checks only when the frontend will be built. If Node is missing or too old, it stops, shows what it found and links to the NodeSource install steps.
 
 ## [3.0.0] - 2026-11-22
 

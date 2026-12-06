@@ -30,7 +30,7 @@ FAST_MODELS = {
     "google": "gemini-1.5-flash",
     "groq": "llama-3.1-8b-instant",
     "deepseek": "deepseek-chat",
-    "local": "smollm2:360m",
+    "local": DEFAULT_MODELS[LLMProvider.LOCAL],  # must support tools and be pulled
     "hailo": "qwen2:1.5b",
 }
 

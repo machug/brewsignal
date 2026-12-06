@@ -1687,7 +1687,7 @@
 										<ol>
 											<li>Install from <a href="https://ollama.ai/download" target="_blank" rel="noopener">ollama.ai</a></li>
 											<li>Run: <code>OLLAMA_HOST=0.0.0.0 ollama serve</code></li>
-											<li>Pull a model: <code>ollama pull llama3:8b</code></li>
+											<li>Pull a model: <code>ollama pull qwen2.5:3b</code></li>
 											<li>Enter the remote machine's IP below</li>
 										</ol>
 										{#if localModeActive && aiAccelerator?.available && aiAccelerator?.ollama_server?.running}
@@ -1704,14 +1704,14 @@
 										<p>Local Ollama is recommended for this system.</p>
 										<ol>
 											<li>Install from <a href="https://ollama.ai/download" target="_blank" rel="noopener">ollama.ai</a></li>
-											<li>Pull a model: <code>ollama pull llama3:8b</code></li>
+											<li>Pull a model: <code>ollama pull qwen2.5:3b</code></li>
 											<li>Keep the default URL (localhost)</li>
 										</ol>
 									{:else}
 										<!-- Generic/unknown platform -->
 										<ol>
 											<li>Install from <a href="https://ollama.ai/download" target="_blank" rel="noopener">ollama.ai</a></li>
-											<li>Pull a model: <code>ollama pull llama3:8b</code></li>
+											<li>Pull a model: <code>ollama pull qwen2.5:3b</code></li>
 										</ol>
 										<p class="hint">For remote Ollama, run: <code>OLLAMA_HOST=0.0.0.0 ollama serve</code></p>
 									{/if}

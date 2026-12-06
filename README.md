@@ -23,7 +23,7 @@ Name a commercial beer. The assistant researches it, then writes a recipe you ca
 "A hazy pale ale around 5.5% with the hops I have in stock." The assistant builds the recipe from:
 
 - the BJCP style guidelines,
-- a yeast library of 449+ strains, plus hop and fermentable reference libraries,
+- a yeast library of 449 strains, plus hop and fermentable reference libraries,
 - your own hop and yeast inventory and your equipment profiles.
 
 It can also edit an existing recipe in place. It lists each change in plain words, with the stats before and after, and asks you to approve it.
@@ -57,14 +57,14 @@ To use the assistant, open **System** → **AI Brewing Assistant** and add an AP
 - Raspberry Pi 3B+ or newer
 - Python 3.11+
 - Raspberry Pi OS with a `pi` user (the install script runs the service as `pi`)
-- Node.js 22.12+ to build the frontend. **Known issue:** the install script installs the distribution's Node.js, and Raspberry Pi OS Bookworm ships Node 18, so the frontend build fails there. A fix is in progress.
+- Node.js 22.12+ (or 24+) with npm 8+, to build the frontend. Install it before you run the install script. Raspberry Pi OS Bookworm ships Node 18, so install Node 22 from [NodeSource](https://github.com/nodesource/distributions). The script checks this first and stops without changing anything if Node is too old.
 - Bluetooth (built-in or USB) for Tilt and RAPT Pill
 
 ## Features
 
 **Monitoring**
 - Live gravity and temperature over WebSocket
-- Charts with 1H/6H/24H/7D/30D ranges, filtered gravity and temperature lines, and heating and cooling bands
+- Charts with 1H/6H/24H/7D/30D/All ranges, filtered gravity and temperature lines, and heating and cooling bands
 - Gravity as SG, Plato or Brix; temperature as °C or °F
 - Calibration per device
 - Readings are kept permanently; export to CSV
@@ -109,10 +109,10 @@ To use the assistant, open **System** → **AI Brewing Assistant** and add an AP
 
 Open **System** → **AI Brewing Assistant** and turn on **Enable AI Assistant**:
 
-1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. The assistant needs a model that can call tools on every message; the small local models in the Ollama list cannot, so use a hosted provider for the assistant.
+1. **Provider** - OpenRouter, OpenAI, Google AI, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. The assistant needs a model that can call tools on every message; the small local models in the Ollama list cannot, so use a hosted provider for the assistant.
 2. **API Key** - stored in the database. `GET /api/config` returns it masked.
 3. **Model** - the OpenRouter list comes from its live catalogue.
-4. **Tavily API Key** (optional) - turns on web search for beer cloning.
+4. **Web search API key (Tavily)** (optional) - turns on web search for beer cloning.
 
 The assistant runs on Pydantic AI and talks to each provider through its OpenAI-compatible API. Prompt caching is on for Claude models through OpenRouter, which cuts the cost of long chats.
 
@@ -132,7 +132,7 @@ On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background
 
 ### Safety
 
-- The assistant opens a link on its own only if it came from your message or a search result. For any other link it shows the full address and asks first.
+- The assistant opens a link on its own only if it came from your message or a search result. For any other link it shows the full address and asks first. YouTube links are the exception: it reads the captions of any YouTube video without asking.
 - It cannot fetch addresses on your home network (the Pi, Home Assistant, the router).
 - Images in its replies are shown as links, not loaded automatically.
 
@@ -145,14 +145,14 @@ On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background
 | iSpindel | HTTP POST to `/api/ingest/ispindel` |
 | GravityMon | HTTP POST to `/api/ingest/gravitymon` (or `/api/ingest/ispindel`; the extended format is detected) |
 
-New devices appear on **System** → **Paired devices**, under **Detected Devices**. Pair a device, then assign it to a fermenting batch, to save and chart its readings. Until then, iSpindel and GravityMon posts get an HTTP 400 reply, even though the device is registered.
+New devices appear on **System** → **Paired devices**, under **Detected Devices**. Pair a device, then assign it to a Fermenting or Conditioning batch whose readings are not paused, to save and chart its readings. Until then, iSpindel and GravityMon posts get an HTTP 400 reply, even though the device is registered.
 
 ## Batch Management
 
 ### Statuses
 
 - **Planning** and **Brewing** - a device can be assigned and its live readings show, but readings are not saved. The batch follows the recipe's numbers live. A Planning batch with a device, a cooler and a target runs the cooler (not the heater) to chill wort before pitching.
-- **Fermenting** - readings are saved and temperature control runs. The batch keeps the recipe's expected OG and FG from when it started, so later recipe edits do not move its OG and FG based alerts or predictions. Dry hop reminders still follow the recipe's current hops.
+- **Fermenting** - readings are saved and temperature control runs. The batch keeps the recipe's expected OG and FG from when it started, so later recipe edits do not move its OG and FG based alerts or predictions. Dry hop reminders still follow the recipe's current hops. If the batch has no yeast of its own, yeast temperature alerts and predictions also use the recipe's current yeast.
 - **Conditioning** - readings are still saved and temperature control still runs.
 - **Completed** and **Archived** - readings are no longer saved and temperature control stops.
 

@@ -300,7 +300,10 @@ class TestReviewRecipeStyleAutoFixFlag:
         assert "auto_fix" not in tool["function"]["parameters"]["properties"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("args", [{}, {"auto_fix": False}, {"auto_fix": "false"}, {"auto_fix": "0"}])
+    @pytest.mark.parametrize("args", [
+        {}, {"auto_fix": False}, {"auto_fix": "false"}, {"auto_fix": "0"},
+        {"auto_fix": "off"}, {"auto_fix": "none"}, {"auto_fix": "null"},
+    ])
     async def test_no_note_when_auto_fix_not_requested(self, test_db: AsyncSession, apa_style: Style, args):
         from backend.services.llm.tools import execute_tool
 
@@ -324,3 +327,21 @@ class TestReviewRecipeStyleAutoFixFlag:
         )
         assert "error" in result
         assert "auto_fix_applied" not in result
+
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("flag", [True, "true", "1", "yes", " True "])
+    async def test_note_when_auto_fix_requested(self, test_db: AsyncSession, apa_style: Style, flag):
+        from backend.services.llm.tools import execute_tool
+
+        recipe = Recipe(name="R", type="all-grain", style_id=apa_style.id, batch_size_liters=20, user_id="test-user")
+        recipe.fermentables.append(RecipeFermentable(name="Pale", amount_kg=4.0, color_srm=3, yield_percent=80))
+        test_db.add(recipe)
+        await test_db.commit()
+        await test_db.refresh(recipe)
+        sent = {"recipe_id": recipe.id, "auto_fix": flag}
+        before = dict(sent)
+        result = await execute_tool(test_db, "review_recipe_style", sent, user_id="test-user")
+        assert sent == before
+        assert result["auto_fix_applied"] is False
+        assert "update_recipe" in result["auto_fix_note"]

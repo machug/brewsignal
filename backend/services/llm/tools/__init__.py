@@ -1268,7 +1268,7 @@ async def execute_tool(
         # auto_fix was removed (it edited recipes without approval); ignore it if a model still sends it.
         auto_fix = arguments.get("auto_fix")
         if isinstance(auto_fix, str):
-            auto_fix = auto_fix.strip().lower() not in ("", "false", "0", "no")
+            auto_fix = auto_fix.strip().lower() in ("true", "1", "yes", "on")
         result = await review_recipe_style(
             db, user_id=user_id, **{k: v for k, v in arguments.items() if k != "auto_fix"}
         )

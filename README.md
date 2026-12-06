@@ -57,7 +57,7 @@ To use the assistant, open **System** → **AI Brewing Assistant** and add an AP
 - Raspberry Pi 3B+ or newer
 - Python 3.11+
 - Raspberry Pi OS with a `pi` user (the install script runs the service as `pi`)
-- Node.js 22.12+ to build the frontend (Raspberry Pi OS Bookworm ships Node 18)
+- Node.js 22.12+ to build the frontend. **Known issue:** the install script installs the distribution's Node.js, and Raspberry Pi OS Bookworm ships Node 18, so the frontend build fails there. A fix is in progress.
 - Bluetooth (built-in or USB) for Tilt and RAPT Pill
 
 ## Features
@@ -83,7 +83,7 @@ To use the assistant, open **System** → **AI Brewing Assistant** and add an AP
 
 **Recipes**
 - Import BeerXML, BeerJSON, Brewfather JSON and BrewSignal files
-- Export to Brewfather, BeerJSON and BrewSignal v2
+- Export to Brewfather from the recipe page; BeerJSON and BrewSignal v2 export through the API
 - OG, FG, ABV, IBU and colour calculated by the server on every read, with whirlpool hop-stand IBU
 - Scale a recipe to a vessel preset (Grainfather, BrewZilla, Braumeister, corny keg) or any size
 - Warnings when a recipe does not fit your equipment
@@ -109,7 +109,7 @@ To use the assistant, open **System** → **AI Brewing Assistant** and add an AP
 
 Open **System** → **AI Brewing Assistant** and turn on **Enable AI Assistant**:
 
-1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. Recipe design and cloning need a model that can call tools; the small local models in the Ollama list cannot.
+1. **Provider** - OpenRouter, OpenAI, Google Gemini, Groq, DeepSeek or Ollama (local). Choose OpenRouter for Anthropic Claude models. The assistant needs a model that can call tools on every message; the small local models in the Ollama list cannot, so use a hosted provider for the assistant.
 2. **API Key** - stored in the database. `GET /api/config` returns it masked.
 3. **Model** - the OpenRouter list comes from its live catalogue.
 4. **Tavily API Key** (optional) - turns on web search for beer cloning.
@@ -122,7 +122,7 @@ On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background
 
 | Area | Tools |
 |------|-------|
-| Recipes | Read, preview, save and edit recipes (saves and edits need your approval); review a recipe |
+| Recipes | Read, preview, save and edit recipes; review a recipe |
 | Research | Web search (Tavily), read web pages, read YouTube captions |
 | Reference | Yeast strains, BJCP styles, hop varieties, fermentables |
 | Your brewery | Hop inventory (stock updates need your approval), yeast inventory (read-only), equipment profiles |
@@ -145,14 +145,14 @@ On a Pi with a Hailo AI HAT, the **Local Lite LLM** switch runs small background
 | iSpindel | HTTP POST to `/api/ingest/ispindel` |
 | GravityMon | HTTP POST to `/api/ingest/gravitymon` (or `/api/ingest/ispindel`; the extended format is detected) |
 
-New devices appear under **Detected Devices** under **System** → **Paired devices**. Pair a device, then assign it to a batch, to save and chart its readings.
+New devices appear on **System** → **Paired devices**, under **Detected Devices**. Pair a device, then assign it to a fermenting batch, to save and chart its readings. Until then, iSpindel and GravityMon posts get an HTTP 400 reply, even though the device is registered.
 
 ## Batch Management
 
 ### Statuses
 
 - **Planning** and **Brewing** - a device can be assigned and its live readings show, but readings are not saved. The batch follows the recipe's numbers live. A Planning batch with a device, a cooler and a target runs the cooler (not the heater) to chill wort before pitching.
-- **Fermenting** - readings are saved and temperature control runs. The batch keeps the recipe's expected OG and FG from when it started, so later recipe edits do not move its alerts or predictions.
+- **Fermenting** - readings are saved and temperature control runs. The batch keeps the recipe's expected OG and FG from when it started, so later recipe edits do not move its OG and FG based alerts or predictions. Dry hop reminders still follow the recipe's current hops.
 - **Conditioning** - readings are still saved and temperature control still runs.
 - **Completed** and **Archived** - readings are no longer saved and temperature control stops.
 
@@ -177,7 +177,7 @@ Set a heater and/or cooler switch from Home Assistant on each batch, with a targ
 
 Each device has its own pipeline, reset for each new batch:
 
-- **Kalman filter** - smooths gravity and temperature using the device's measured noise. One bubble spike is held back; three readings in a row that agree count as a real change.
+- **Kalman filter** - smooths gravity and temperature using a noise profile per device type (measured on a Tilt, assumed for the others). One bubble spike is held back; three readings in a row that agree count as a real change.
 - **Anomaly detection** - flags a sudden step in gravity (a dry hop, or a moved hydrometer).
 - **Stall detection** - gravity stopped falling while still well above the expected FG.
 - **Predictions** - final gravity and hours remaining. Early on the prediction starts from the recipe FG, bounded by the yeast's attenuation; once fermentation slows, the readings decide.
@@ -192,7 +192,7 @@ Each device has its own pipeline, reset for each new batch:
 | `SCANNER_FILES_PATH` | Read TiltPi JSON files (legacy) | - |
 | `SCANNER_RELAY_HOST` | Relay readings from a remote TiltPi | - |
 
-Everything else is set on the **System** page.
+Most other settings are on the **System** page. Advanced overrides, such as temperature-control safety limits (`BREWSIGNAL_*`) and ML tuning (`TILT_ML_*`), are environment variables.
 
 ### Push Notifications
 

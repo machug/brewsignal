@@ -1046,7 +1046,9 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
         else:
             changed = _naive_utc(pause_changed or stamps[-1])
             gaps = [a - b for a, b in zip(stamps, stamps[1:]) if not b < changed < a]  # no gap of a pause
-            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * statistics.median_low(gaps))
+            # An earlier pause can be in there too: with few readings the lower median skips it.
+            median = statistics.median_low if pause_changed else statistics.median
+            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * median(gaps))
             # Nothing is stored during a pause: count from Resume.
             age = ref - max(stamps[0], changed)
         # The temperature controller already raises a critical sensor_stale

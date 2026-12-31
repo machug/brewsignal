@@ -177,6 +177,12 @@ async def test_resume_waits_for_a_new_reading(test_db, clock):
         set_reading(clock, 26.0, age=timedelta(minutes=-1))
         await cycle(router, test_db, b)
         assert router.ons() == [] and await active_alerts(test_db, b.id) == []
+    latest_readings["BLUE"]["last_seen"] = (clock() + timedelta(minutes=2)).isoformat()
+    latest_readings["BLUE"]["received_at"] = clock().isoformat()
+    clock.advance(minutes=3)  # its own time is after the wait, but it came in before
+    await cycle(router, test_db, b)
+    assert router.ons() == [] and await active_alerts(test_db, b.id) == []
+    clock.advance(minutes=-3)
     tc.set_manual_override(None, batch_id=b.id, device_type="cooler")
     set_reading(clock, 26.0)
 
@@ -241,14 +247,17 @@ async def test_a_heater_that_ignores_off_gives_an_alert(test_db, clock, paused):
 
 
 @pytest.mark.asyncio
-async def test_stuck_alert_stays_until_the_switch_is_off(test_db, clock):
-    """Over a restart, a Resume and the end of the batch."""
+@pytest.mark.parametrize("unreadable", [False, True])
+async def test_stuck_alert_stays_until_the_switch_is_off(test_db, clock, unreadable):
+    """Over a restart, a Resume and the end of the batch, and not longer."""
     b = await make_batch(test_db)
     set_reading(clock, 15.0)
     router = FakeRouter({HEATER: "off", COOLER: "off"})
     await cycle(router, test_db, b)
     await press_pause(test_db, clock, b, True)
     router.fail.add((HEATER, "off"))
+    if unreadable:
+        router.states[HEATER] = None
 
     async def one_pass(keep=frozenset({HEATER, COOLER})):
         clock.advance(minutes=1)
@@ -267,11 +276,12 @@ async def test_stuck_alert_stays_until_the_switch_is_off(test_db, clock):
     assert await one_pass() == ["switch_stuck"]
     b.status = "completed"
     await test_db.commit()
+    b.heater_entity_id = "switch.new"
+    await test_db.commit()
     assert await one_pass(keep=set()) == ["switch_stuck"]
     router.fail.clear()
-    await one_pass(keep=set())
-    assert router.states[HEATER] == "off"
-    assert await one_pass(keep=set()) == []
+    router.states.update({HEATER: "off", COOLER: "on"})  # the fridge runs again
+    assert await one_pass(keep={COOLER}) == []
 
 
 @pytest.mark.asyncio

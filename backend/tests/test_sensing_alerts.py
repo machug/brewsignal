@@ -213,14 +213,20 @@ async def test_reminder_edge_cases(test_db, fields, stale, expected):
 
 
 @pytest.mark.asyncio
-async def test_a_pause_does_not_stretch_the_offline_limit(test_db):
+@pytest.mark.parametrize("minutes, resumed", [
+    ((-125, 0, 5, 130), 125),  # two pauses, 125 min each: the last one does not count, the lower median skips the other
+    ((0, 5, 125), 140),        # the last pause has no reading after it yet
+])
+async def test_a_pause_does_not_stretch_the_offline_limit(test_db, minutes, resumed):
     batch = await _batch(test_db)
-    for minutes in (-5, 0, 125):  # paused from 1 to 120
+    for m in minutes:
         test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
-                            timestamp=T0 + timedelta(minutes=minutes)))
-    batch.readings_pause_changed_at = T0 + timedelta(minutes=120)
+                            timestamp=T0 + timedelta(minutes=m)))
+    batch.readings_pause_changed_at = T0 + timedelta(minutes=resumed)
     await test_db.flush()
-    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=160)) == 1
+    last = T0 + timedelta(minutes=max(minutes[-1], resumed))
+    assert await check_offline_sensors(test_db, now=last + timedelta(minutes=25)) == 0
+    assert await check_offline_sensors(test_db, now=last + timedelta(minutes=35)) == 1
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ restart to see readings.
 
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -49,8 +50,9 @@ def load_readings_cache() -> None:
             cached = json.load(f)
 
         if isinstance(cached, dict):
-            latest_readings.update({k: v for k, v in cached.items() if isinstance(v, dict)})
-            logger.info(f"Loaded {len(cached)} cached readings from {cache_path}")
+            valid = {k: v for k, v in cached.items() if isinstance(v, dict)}
+            latest_readings.update(valid)
+            logger.info(f"Loaded {len(valid)} of {len(cached)} cached readings from {cache_path}")
     except (json.JSONDecodeError, IOError) as e:
         logger.warning(f"Failed to load readings cache: {e}")
 
@@ -73,7 +75,9 @@ def update_reading(device_id: str, reading: dict) -> None:
         device_id: The device identifier
         reading: The reading payload dict
     """
-    latest_readings[device_id] = reading
+    # received_at: our own clock, also when the device sends its own time. A payload
+    # copied from the cache (device settings changed) keeps the old one.
+    latest_readings[device_id] = {"received_at": datetime.now(timezone.utc).isoformat(), **reading}
     # Persist after each update - this is fast enough for the low frequency
     # of readings (every few seconds for Tilt BLE, every 5 min for GravityMon)
     save_readings_cache()

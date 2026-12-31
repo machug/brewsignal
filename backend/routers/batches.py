@@ -601,6 +601,8 @@ async def update_batch(
     if pause_changed:
         batch.readings_paused = update.readings_paused
         batch.readings_pause_changed_at = datetime.now(timezone.utc)
+        # The rest rule needs an unbroken hold
+        batch.rest_below_since = batch.rest_confirmed_at = batch.rest_hold_trigger_sg = None
     # Timer state
     if update.timer_phase is not None:
         batch.timer_phase = update.timer_phase

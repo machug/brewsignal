@@ -330,10 +330,10 @@
 			// After an error also read the batch again: it can be paused in another window
 			const [status, fresh] = await Promise.allSettled([
 				fetchBatchControlStatus(id),
-				errors.length ? fetchBatch(id) : batch
+				errors.length ? fetchBatch(id) : null
 			]);
 			if (status.status === 'fulfilled') controlStatus = status.value;
-			if (fresh.status === 'fulfilled') batch = fresh.value;
+			if (fresh.status === 'fulfilled' && fresh.value) batch = fresh.value;
 			if (status.status === 'rejected' || fresh.status === 'rejected') {
 				statusError = `${statusError ?? ''} The state below can be old. Reload the page.`.trim();
 			}

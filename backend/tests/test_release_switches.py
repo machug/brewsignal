@@ -1606,7 +1606,10 @@ async def test_a_paused_batch_does_not_give_the_fridge_to_idle_mode(client, test
     await chamber(test_db, clock, 20.0)
     woken = []
     monkeypatch.setattr(tc, "_trigger_immediate_check", lambda: woken.append(1))
+    b.rest_below_since = clock()
+    await test_db.commit()
     assert (await client.put(f"/api/batches/{b.id}", json={"readings_paused": True})).status_code == 200
-    assert woken
+    await test_db.refresh(b)
+    assert woken and b.rest_below_since is None  # the hold of the rest rule starts again too
     await one_loop(monkeypatch, test_db, router)
     assert ("switch.beer_cooling", "on") not in router.calls and router.states == {HEATER: "off", COOLER: "off"}

@@ -7,6 +7,7 @@ Supports multiple control backends via the device control abstraction layer:
 """
 
 import asyncio
+import json
 import logging
 import os
 from types import SimpleNamespace
@@ -571,12 +572,13 @@ async def set_cooler_state_for_batch(
 
 async def _raise_alert(
     db, batch: Batch, alert_type: str, message: str, severity: str = AlertSeverity.CRITICAL,
+    context: Optional[str] = None,
 ) -> None:
     """Persist (upsert) an alert on the batch (critical unless stated). Never raises."""
     try:
         await _upsert_alert(
             db, batch.id, batch.device_id, alert_type, severity,
-            message, None, None, _now(),
+            message, context, None, _now(),
         )
         await db.commit()
     except Exception as e:
@@ -599,14 +601,15 @@ async def _clear_batch_alert(db, batch_id: int, alert_type: str) -> None:
             pass
 
 
-def get_device_reading_time(device_id: str) -> Optional[datetime]:
-    """Timestamp of the cached reading for a device, or None if missing or unparseable."""
+def get_device_reading_time(device_id: str, received: bool = False) -> Optional[datetime]:
+    """Timestamp of the cached reading for a device, or None if missing or unparseable.
+    With `received`, the time it came in, by our own clock (state.update_reading)."""
     from .state import latest_readings
 
     reading = latest_readings.get(device_id) if device_id else None
     if not reading:
         return None
-    ts = reading.get("last_seen") or reading.get("timestamp")
+    ts = reading.get("received_at") if received else reading.get("last_seen") or reading.get("timestamp")
     if not ts:
         return None
     try:
@@ -658,12 +661,17 @@ def _pause_hides_reading(batch) -> bool:
     if batch.readings_paused:
         return True
     resumed = _utc(batch.readings_pause_changed_at)
-    if resumed is None or not batch.device_id:
+    if resumed is None:
         return False
-    if _now() <= resumed + RESUME_SETTLE:
-        return True  # also when the reading has a time in the future
+    settled = resumed + RESUME_SETTLE
+    if _now() <= settled:
+        return True
+    if not batch.device_id:
+        return False  # no reading will come: do not refuse a manual ON for ever
     seen = get_device_reading_time(batch.device_id)
-    return seen is None or seen <= resumed + RESUME_SETTLE
+    received = get_device_reading_time(batch.device_id, received=True) or seen
+    # The device clock can be ahead, so both times must be after the wait and not in the future.
+    return seen is None or min(seen, received) <= settled or received > _now()
 
 
 def _max_on_minutes(kind: str) -> float:
@@ -1192,11 +1200,13 @@ async def control_batch_temperature(
                 failed_before = (await _entity(db, entity))["failed_off"]
                 off = await _ensure_batch_off(router, db, batch_id, kind, entity, wort_temp, ambient_temp, target_temp, device_id)
                 if failed_before and not off:
-                    stuck.append(f"{kind} {entity}")
+                    stuck.append((kind, entity))
         if stuck:
             await _raise_alert(
                 db, batch, AlertType.SWITCH_STUCK,
-                f"Batch {batch_id}: {' and '.join(stuck)} must be off now, but does not confirm it. Check the switch.",
+                f"Batch {batch_id}: {' and '.join(' '.join(s) for s in stuck)} must be off now, "
+                "but does not confirm it. Check the switch.",
+                context=json.dumps([entity for _, entity in stuck]),
             )
         if hidden and (
             batch.readings_paused
@@ -1534,17 +1544,15 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
                 logger.error(f"{entity}: still on after OFF, will try again")
                 hold = True
 
-        # A stuck-switch alert ends when no switch of its batch has an open record or a
-        # failed OFF. Checked here because the batch can be completed by now.
-        for batch_id, *switches in (await db.execute(
-            select(Batch.id, Batch.heater_entity_id, Batch.cooler_entity_id)
-            .join(FermentationAlert, FermentationAlert.batch_id == Batch.id)
-            .where(
+        # A stuck-switch alert ends when each switch it names reads off. Checked here because
+        # the batch can be completed, or have another switch, by now.
+        for batch_id, context in (await db.execute(
+            select(FermentationAlert.batch_id, FermentationAlert.context).where(
                 FermentationAlert.alert_type == AlertType.SWITCH_STUCK,
                 FermentationAlert.cleared_at.is_(None),
             )
         )).all():
-            if not any(e in ours or _entity_state.get(e, {}).get("failed_off") for e in switches):
+            if all([await _read_state(router, e) == "off" for e in json.loads(context or "[]")]):
                 await _clear_batch_alert(db, batch_id, AlertType.SWITCH_STUCK)
     except Exception as e:
         logger.error(f"Release of uncontrolled switches failed: {e}", exc_info=True)

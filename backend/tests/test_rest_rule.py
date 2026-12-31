@@ -1,6 +1,6 @@
 """Automatic diacetyl rest rule (tilt_ui-ml8e): gravity-triggered, debounced, one-shot."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -108,7 +108,7 @@ async def test_noise_spike_restarts_the_hold(test_db, clock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["stale", "anomaly", "paused", "no_sg", "implausible"])
+@pytest.mark.parametrize("bad", ["stale", "anomaly", "paused", "resumed", "no_sg", "implausible"])
 async def test_untrustworthy_reading_restarts_the_hold(test_db, clock, bad):
     b = await make_batch(test_db)
     await run_hours(test_db, clock, b.id, 2.5, 1.019)
@@ -122,7 +122,9 @@ async def test_untrustworthy_reading_restarts_the_hold(test_db, clock, bad):
         set_sg(clock, 0.0)
     else:
         set_sg(clock, 1.000)
-        (await test_db.get(Batch, b.id)).readings_paused = True
+        fresh = await test_db.get(Batch, b.id)
+        fresh.readings_paused = bad == "paused"
+        fresh.readings_pause_changed_at = clock()
         await test_db.commit()
     b = await cycle(test_db, b.id)
     assert b.rest_below_since is None and b.rest_fired_at is None and b.temp_target == 18.0
@@ -292,6 +294,7 @@ async def test_rule_inactive(test_db, clock, kw):
     {"temp_target": 19.0},
     {"rest_hold_hours": 12.0},         # brewer asked for a longer hold
     {"readings_paused": True},         # brewer is taking the hydrometer out
+    {"readings_pause_changed_at": datetime(2026, 11, 11, tzinfo=timezone.utc)},  # paused and resumed again
     {"measured_og": 1.070},            # trigger gravity changed
 ])
 async def test_stale_snapshot_does_not_fire_after_api_edit(test_db, clock, edit):

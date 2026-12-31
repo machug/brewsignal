@@ -181,6 +181,8 @@ async def test_a_forgotten_pause_gives_a_reminder(test_db, client, monkeypatch, 
     async def pause(on):
         r = await client.put(f"/api/batches/{batch.id}", json={"readings_paused": on})
         assert r.status_code == 200 and r.json()["readings_paused"] is on
+        await test_db.rollback()  # the end of a request: what was not committed is lost
+        await test_db.refresh(batch)
         assert await _active(test_db, batch) == {}
 
     for n in (1, 2):
@@ -190,6 +192,35 @@ async def test_a_forgotten_pause_gives_a_reminder(test_db, client, monkeypatch, 
             assert await check_offline_sensors(test_db, now=now + timedelta(minutes=minutes)) == 1
         assert len(pushed) == n and pushed[-1].startswith("Readings are paused")
         await pause(False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields, stale, expected", [
+    ({"readings_pause_changed_at": T0}, True, 1),                     # the reminder comes also with sensor_stale up
+    ({"readings_pause_changed_at": T0, "device_id": None}, False, 1),  # no hydrometer: the page has the button too
+    ({}, False, 0),                                                    # paused before the column existed
+])
+async def test_reminder_edge_cases(test_db, fields, stale, expected):
+    batch = await _batch(test_db)
+    batch.readings_paused = True
+    for k, v in fields.items():
+        setattr(batch, k, v)
+    if stale:
+        test_db.add(FermentationAlert(batch_id=batch.id, alert_type=AlertType.SENSOR_STALE,
+                                      severity="critical", message="stale"))
+    await test_db.flush()
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=35)) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_pause_does_not_stretch_the_offline_limit(test_db):
+    batch = await _batch(test_db)
+    for minutes in (-5, 0, 125):  # paused from 1 to 120
+        test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
+                            timestamp=T0 + timedelta(minutes=minutes)))
+    batch.readings_pause_changed_at = T0 + timedelta(minutes=120)
+    await test_db.flush()
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=160)) == 1
 
 
 @pytest.mark.asyncio

@@ -5,7 +5,7 @@ import pytest
 from backend import temp_controller as tc
 from backend.routers import control as control_router
 from backend.tests.test_temp_controller_safety import (  # noqa: F401
-    COOLER, HEATER, FakeRouter, clean_state, clock, make_batch,
+    COOLER, HEATER, FakeRouter, clean_state, clock, make_batch, set_reading,
 )
 
 
@@ -80,7 +80,8 @@ async def test_nothing_turns_on_by_hand_while_readings_are_paused(test_db, clock
     b.readings_paused = True
     await test_db.commit()
     router = FakeRouter({HEATER: "off", COOLER: "off"})
-    for batch_id in (None, b.id):
+    old = await make_batch(test_db, name="old", status="completed")
+    for batch_id in (None, b.id, old.id):
         ok, msg = await tc.manual_switch(router, test_db, HEATER, "heater", "on", batch_id=batch_id)
         assert not ok and "paused" in msg and router.ons() == []
 
@@ -90,3 +91,11 @@ async def test_nothing_turns_on_by_hand_while_readings_are_paused(test_db, clock
     r = (await client.post("/api/control/override", json=body)).json()
     assert not r["success"] and "Resume" in r["message"]
     assert (await client.post("/api/control/override", json={**body, "state": "off"})).json()["success"]
+
+    b.readings_paused, b.readings_pause_changed_at = False, clock()
+    await test_db.commit()
+    set_reading(clock, 26.0)  # from before Resume
+    assert not (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]
+    clock.advance(minutes=6)
+    set_reading(clock, 15.0)
+    assert (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]

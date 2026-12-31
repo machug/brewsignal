@@ -634,8 +634,8 @@ class Batch(Base):
 
     # Reading control - pause storage during manual gravity checks
     readings_paused: Mapped[bool] = mapped_column(default=False)
-    # Last press of Pause or Resume: start of the pause, or the time from which readings count again
-    readings_pause_changed_at: Mapped[Optional[datetime]] = mapped_column()
+    # Last press of Pause or Resume
+    readings_pause_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
     # Brew day timer state (persisted for multi-device sync)
     timer_phase: Mapped[Optional[str]] = mapped_column(String(20))  # idle, mash, boil, complete

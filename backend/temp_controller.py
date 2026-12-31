@@ -641,9 +641,14 @@ def _stale_limit(device_id: str) -> timedelta:
     return timedelta(minutes=SENSOR_STALE_MINUTES * mult)
 
 
+# After Resume the hydrometer needs some time to reach the beer temperature. This also
+# covers a reading that was taken before Resume and came in after it.
+RESUME_SETTLE = timedelta(minutes=5)
+
+
 def _pause_hides_reading(batch) -> bool:
     """True if the cached reading may come from a hydrometer out of the beer (F5):
-    the readings are paused, or the reading is not newer than Resume.
+    the readings are paused, or no reading came in since RESUME_SETTLE after Resume.
 
     Only from fermenting on: a planned batch has no Pause/Resume button, so a flag
     left on it does not count.
@@ -653,8 +658,10 @@ def _pause_hides_reading(batch) -> bool:
     if batch.readings_paused:
         return True
     resumed = _utc(batch.readings_pause_changed_at)
+    if resumed is None:
+        return False
     seen = get_device_reading_time(batch.device_id)
-    return resumed is not None and seen is not None and seen <= resumed
+    return seen is None or seen <= resumed + RESUME_SETTLE
 
 
 def _max_on_minutes(kind: str) -> float:
@@ -834,7 +841,7 @@ def rest_trigger_sg(og: Optional[float], fg: Optional[float], percent: Optional[
 # rule makes is conditional on these still holding the values this cycle read,
 # so an edit through the API always wins and is evaluated on the next cycle.
 _REST_DECISION_FIELDS = (
-    "status", "device_id", "recipe_id", "measured_og", "readings_paused", "temp_target",
+    "status", "device_id", "recipe_id", "measured_og", "readings_paused", "readings_pause_changed_at", "temp_target",
     "expected_og", "expected_fg",
     "rest_trigger_percent", "rest_temp_target", "rest_hold_hours", "rest_fired_at",
 )
@@ -1174,31 +1181,30 @@ async def control_batch_temperature(
 
     # Stale-sensor guard: never act on a missing, old or untrustworthy reading
     # (includes the reading cache reloaded from disk at startup).
-    wort_temp = get_device_temp(device_id) if device_id else None
-    age = get_device_reading_age(device_id) if device_id else None
-    stale = wort_temp is None or age is None or age > _stale_limit(device_id)
     hidden = _pause_hides_reading(batch)
-    if stale or hidden:
+    wort_temp = get_device_temp(device_id) if device_id and not hidden else None
+    age = get_device_reading_age(device_id) if device_id else None
+    if wort_temp is None or age is None or age > _stale_limit(device_id):
         stuck = []
         for kind, entity in (("heater", heater_entity), ("cooler", cooler_entity)):
             if entity:
                 failed_before = (await _entity(db, entity))["failed_off"]
-                if not await _ensure_batch_off(
-                    router, db, batch_id, kind, entity,
-                    None if hidden else wort_temp, ambient_temp, target_temp, device_id,
-                ) and failed_before:
+                off = await _ensure_batch_off(router, db, batch_id, kind, entity, wort_temp, ambient_temp, target_temp, device_id)
+                if failed_before and not off:
                     stuck.append(f"{kind} {entity}")
-        if batch.readings_paused and hidden or not stale:
-            # The page shows the pause; check_offline_sensors reminds of a forgotten one.
+        if stuck:
+            await _raise_alert(
+                db, batch, AlertType.SWITCH_STUCK,
+                f"Batch {batch_id}: {' and '.join(stuck)} must be off now, but does not confirm it. Check the switch.",
+            )
+        else:
+            await _clear_batch_alert(db, batch_id, AlertType.SWITCH_STUCK)
+        if hidden and (
+            batch.readings_paused
+            or _now() - _utc(batch.readings_pause_changed_at) <= RESUME_SETTLE + _stale_limit(device_id)
+        ):
+            # The page shows the pause, and check_offline_sensors reminds of a forgotten one.
             await _clear_batch_alert(db, batch_id, AlertType.SENSOR_STALE)
-            if stuck:
-                await _raise_alert(
-                    db, batch, AlertType.MAX_ON_EXCEEDED,
-                    f"Batch {batch_id}: temperature control is paused, but {' and '.join(stuck)} does not confirm OFF. "
-                    "Check the switch.",
-                )
-            else:
-                await _clear_batch_alert(db, batch_id, AlertType.MAX_ON_EXCEEDED)
             return
         age_txt = "missing" if age is None else f"{age.total_seconds() / 60:.0f} min old"
         msg = (
@@ -1209,6 +1215,7 @@ async def control_batch_temperature(
         await _raise_alert(db, batch, AlertType.SENSOR_STALE, msg)
         return
     await _clear_batch_alert(db, batch_id, AlertType.SENSOR_STALE)
+    await _clear_batch_alert(db, batch_id, AlertType.SWITCH_STUCK)
 
     # Read real device state, track continuous on-time, enforce max-on.
     # NOTE: the sync updates our cache but never resets last_switch, so external
@@ -1799,6 +1806,7 @@ async def temperature_control_loop() -> None:
                         _batch_heater_states.pop(b.id, None)
                         _batch_cooler_states.pop(b.id, None)
                         await _clear_batch_alert(db, b.id, AlertType.SENSOR_STALE)
+                        await _clear_batch_alert(db, b.id, AlertType.SWITCH_STUCK)
                         await _clear_batch_alert(db, b.id, AlertType.EQUIPMENT_CONFLICT)
                     batches = []
 
@@ -2022,17 +2030,16 @@ async def manual_switch(
         return ok, "turned off" if ok else "command failed"
 
     q = select(Batch).where(
-        Batch.deleted_at.is_(None),
-        (Batch.heater_entity_id == entity_id) | (Batch.cooler_entity_id == entity_id),
+        Batch.deleted_at.is_(None)
+        & ((Batch.heater_entity_id == entity_id) | (Batch.cooler_entity_id == entity_id))
+        | (Batch.id == batch_id)
     )
-    if batch_id is not None:
-        q = select(Batch).where(Batch.id == batch_id)
     opposites = set()
     for b in (await db.execute(q)).scalars():
-        if b.status not in ("fermenting", "conditioning", "planning", "brewing") and batch_id is None:
+        if b.status not in ("fermenting", "conditioning", "planning", "brewing") and b.id != batch_id:
             continue
-        if b.readings_paused and b.status in ACTIVE_STATUSES:
-            return False, f"refused: the readings of batch {b.id} are paused"
+        if _pause_hides_reading(b):
+            return False, f"refused: the readings of batch {b.id} are paused, or no new one came in after the pause"
         other = b.cooler_entity_id if kind == "heater" else b.heater_entity_id
         if other and other != entity_id:
             opposites.add(other)

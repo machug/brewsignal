@@ -648,16 +648,17 @@ async def update_batch(
     # equipment conflict into a 500.
     from ..services.alert_service import AlertType, _clear_alert, end_crash_ready
     from ..temp_controller import REST_MIN_ACTIVE_TARGET_C, _trigger_immediate_check
+    if pause_changed:
+        _trigger_immediate_check()  # first: nothing below may keep the switches on
     now = datetime.now(timezone.utc)
     cleared = False
     if pause_changed:
         # Both are judged again from now on; a forgotten pause gets its own reminder.
         for alert_type in (AlertType.SENSOR_STALE, AlertType.SENSOR_OFFLINE):
             cleared = await _clear_alert(db, batch_id, alert_type, now) or cleared
-        _trigger_immediate_check()
     if batch.rest_trigger_percent is None or batch.status != "fermenting":
         # The controller only clears this warning for batches it still drives.
-        cleared = await _clear_alert(db, batch_id, AlertType.REST_BLOCKED, now)
+        cleared = await _clear_alert(db, batch_id, AlertType.REST_BLOCKED, now) or cleared
     if batch.status != "fermenting" or (
         batch.temp_target is not None and batch.temp_target < REST_MIN_ACTIVE_TARGET_C
     ):

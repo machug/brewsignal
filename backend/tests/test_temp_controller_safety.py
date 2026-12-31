@@ -11,7 +11,7 @@ import pytest_asyncio
 from sqlalchemy import select, text
 
 from backend import temp_controller as tc
-from backend.models import Batch, ChamberReading, ControlEntityState, FermentationAlert
+from backend.models import Batch, ChamberReading, ControlEntityState, ControlEvent, FermentationAlert
 from backend.state import latest_readings
 
 T0 = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
@@ -137,30 +137,80 @@ async def test_stale_sensor_turns_both_off_and_resumes(test_db, clock):
     assert "sensor_stale" not in await active_alerts(test_db, b.id)
 
 
+async def press_pause(db, clock, batch, paused):
+    batch.readings_paused = paused
+    batch.readings_pause_changed_at = clock()
+    await db.commit()
+
+
 @pytest.mark.asyncio
-async def test_paused_readings_turn_both_off_and_resume(test_db, clock):
-    """F5: the hydrometer is on the bench at 26 C, the beer is not."""
-    b = await make_batch(test_db)
-    b.readings_paused = True
-    await test_db.commit()
-    router = FakeRouter({HEATER: "on", COOLER: "off"})
-    set_reading(clock, 26.0)
-    tc.set_manual_override("on", batch_id=b.id, device_type="cooler")
-
+@pytest.mark.parametrize("status", ["fermenting", "conditioning"])
+@pytest.mark.parametrize("temp, running", [(26.0, HEATER), (26.0, COOLER), (5.0, HEATER)])
+async def test_paused_readings_turn_both_off(test_db, clock, status, temp, running):
+    """F5: the hydrometer is on the bench, its temperature is not that of the beer."""
+    b = await make_batch(test_db, status=status)
+    await press_pause(test_db, clock, b, True)
+    router = FakeRouter({HEATER: "off", COOLER: "off", running: "on"})
     for _ in range(3):
+        set_reading(clock, temp)
         await cycle(router, test_db, b)
+        assert router.states == {HEATER: "off", COOLER: "off"}
         clock.advance(minutes=6)
-        set_reading(clock, 26.0)
-
-    assert router.states == {HEATER: "off", COOLER: "off"}
-    assert router.ons() == []
+    assert router.ons() == [] and len(router.calls) == 1
     assert await active_alerts(test_db, b.id) == []
+    temps = [e.wort_temp for e in (await test_db.execute(select(ControlEvent))).scalars()]
+    assert temps == [None]  # the bench temperature does not go into the history
 
-    tc.set_manual_override(None, batch_id=b.id, device_type="cooler")
-    b.readings_paused = False
-    await test_db.commit()
+
+@pytest.mark.asyncio
+async def test_resume_waits_for_a_new_reading(test_db, clock):
+    b = await make_batch(test_db)
+    await press_pause(test_db, clock, b, True)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 26.0)  # on the bench
+    clock.advance(minutes=6)
+    await press_pause(test_db, clock, b, False)
     await cycle(router, test_db, b)
-    assert router.ons() == [(COOLER, "on")]
+    assert router.ons() == [] and await active_alerts(test_db, b.id) == []
+
+    clock.advance(minutes=10)  # still nothing new: now it is a stale sensor
+    await cycle(router, test_db, b)
+    assert router.ons() == [] and await active_alerts(test_db, b.id) == ["sensor_stale"]
+
+    set_reading(clock, 15.0)
+    await cycle(router, test_db, b)
+    assert router.ons() == [(HEATER, "on")] and await active_alerts(test_db, b.id) == []
+
+
+@pytest.mark.asyncio
+async def test_override_does_not_start_a_paused_batch_and_still_expires(test_db, clock):
+    b = await make_batch(test_db)
+    tc.set_manual_override("on", duration_minutes=5, batch_id=b.id, device_type="cooler")
+    await press_pause(test_db, clock, b, True)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 26.0)
+    await cycle(router, test_db, b)
+    assert router.ons() == [] and b.id in tc._batch_overrides
+    clock.advance(minutes=6)
+    await cycle(router, test_db, b)
+    assert router.ons() == [] and b.id not in tc._batch_overrides
+
+
+@pytest.mark.asyncio
+async def test_pause_reports_a_heater_that_ignores_off(test_db, clock):
+    b = await make_batch(test_db)
+    await press_pause(test_db, clock, b, True)
+    router = FakeRouter({HEATER: "on", COOLER: "off"})
+    router.fail.add((HEATER, "off"))
+    await cycle(router, test_db, b)
+    assert await active_alerts(test_db, b.id) == []  # one miss: try again first
+    clock.advance(minutes=1)
+    await cycle(router, test_db, b)
+    assert await active_alerts(test_db, b.id) == ["max_on_exceeded"]
+    router.fail.clear()
+    clock.advance(minutes=1)
+    await cycle(router, test_db, b)
+    assert router.states[HEATER] == "off" and await active_alerts(test_db, b.id) == []
 
 
 @pytest.mark.asyncio
@@ -169,8 +219,7 @@ async def test_pause_replaces_the_stale_alert(test_db, clock):
     router = FakeRouter({HEATER: "off", COOLER: "off"})
     await cycle(router, test_db, b)
     assert await active_alerts(test_db, b.id) == ["sensor_stale"]
-    b.readings_paused = True
-    await test_db.commit()
+    await press_pause(test_db, clock, b, True)
     await cycle(router, test_db, b)
     assert await active_alerts(test_db, b.id) == []
 

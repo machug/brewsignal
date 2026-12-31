@@ -2661,6 +2661,7 @@ def _migrate_add_batch_timer_columns(conn):
     - timer_started_at: When the current timer was started
     - timer_duration_seconds: Total duration for the current phase
     - timer_paused_at: When the timer was paused (null if running)
+    - readings_pause_changed_at: Last press of Pause or Resume for the readings
     """
     from sqlalchemy import inspect, text
     inspector = inspect(conn)
@@ -2675,6 +2676,7 @@ def _migrate_add_batch_timer_columns(conn):
         ("timer_started_at", "TIMESTAMP"),
         ("timer_duration_seconds", "INTEGER"),
         ("timer_paused_at", "TIMESTAMP"),
+        ("readings_pause_changed_at", "TIMESTAMP"),
     ]
 
     added = []

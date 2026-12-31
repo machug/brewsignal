@@ -164,17 +164,44 @@ async def test_offline_limit_scales_for_slow_reporters(test_db):
 
 
 @pytest.mark.asyncio
-async def test_a_forgotten_pause_gives_a_reminder(test_db):
+@pytest.mark.parametrize("stored", [0, 10])
+async def test_a_forgotten_pause_gives_a_reminder(test_db, client, monkeypatch, stored):
+    """30 min after Pause, however often readings are stored, and again for the next pause."""
+    pushed = []
+    monkeypatch.setattr("backend.services.push.notify_soon", lambda title, message, url: pushed.append(message))
     batch = await _batch(test_db)
-    batch.readings_paused = True
+    now = datetime.now(timezone.utc)
+    for i in range(stored):  # 15 min apart: the offline limit is 90 min
+        test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
+                            timestamp=now - timedelta(minutes=15 * i)))
+    for alert_type in (AlertType.SENSOR_STALE, AlertType.SENSOR_OFFLINE):
+        test_db.add(FermentationAlert(batch_id=batch.id, alert_type=alert_type, severity="critical", message="old"))
+    await test_db.commit()
+
+    async def pause(on):
+        r = await client.put(f"/api/batches/{batch.id}", json={"readings_paused": on})
+        assert r.status_code == 200 and r.json()["readings_paused"] is on
+        assert await _active(test_db, batch) == {}
+
+    for n in (1, 2):
+        await pause(True)
+        assert await check_offline_sensors(test_db, now=now + timedelta(minutes=25)) == 0
+        for minutes in (35, 40):
+            assert await check_offline_sensors(test_db, now=now + timedelta(minutes=minutes)) == 1
+        assert len(pushed) == n and pushed[-1].startswith("Readings are paused")
+        await pause(False)
+
+
+@pytest.mark.asyncio
+async def test_offline_counts_from_resume(test_db):
+    batch = await _batch(test_db)
     for i in range(3):
         test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
                             timestamp=T0 - timedelta(minutes=5 * i)))
+    batch.readings_pause_changed_at = T0 + timedelta(hours=2)
     await test_db.flush()
-    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=25)) == 0
-    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=35)) == 1
-    alert = (await test_db.execute(select(FermentationAlert))).scalar_one()
-    assert alert.message.startswith("Readings are paused") and "Resume" in alert.message
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(hours=2, minutes=25)) == 0
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(hours=2, minutes=35)) == 1
 
 
 @pytest.mark.asyncio

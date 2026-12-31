@@ -72,3 +72,21 @@ async def test_redundant_manual_on_keeps_max_on_clock(test_db, clock):
     clock.advance(minutes=180)
     await tc.manual_switch(router, test_db, HEATER, "heater", "on")
     assert tc._entity_state[HEATER]["on_since"] == started
+
+
+@pytest.mark.asyncio
+async def test_nothing_turns_on_by_hand_while_readings_are_paused(test_db, clock, client):
+    b = await make_batch(test_db)
+    b.readings_paused = True
+    await test_db.commit()
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    for batch_id in (None, b.id):
+        ok, msg = await tc.manual_switch(router, test_db, HEATER, "heater", "on", batch_id=batch_id)
+        assert not ok and "paused" in msg and router.ons() == []
+
+    from backend.tests.test_release_switches import enable_control
+    await enable_control(test_db)
+    body = {"batch_id": b.id, "device_type": "cooler", "state": "on"}
+    r = (await client.post("/api/control/override", json=body)).json()
+    assert not r["success"] and "Resume" in r["message"]
+    assert (await client.post("/api/control/override", json={**body, "state": "off"})).json()["success"]

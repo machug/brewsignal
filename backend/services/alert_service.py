@@ -999,7 +999,8 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
     """Raise/clear sensor_offline for every active batch with a device (tilt_ui-lgtu).
 
     Offline = no stored reading for max(OFFLINE_MIN, OFFLINE_INTERVALS x the
-    device's median report interval). Must run on a timer: the ingest path
+    device's median report interval). For a batch with paused readings it is the
+    reminder of a forgotten pause: OFFLINE_MIN after Pause. Must run on a timer: the ingest path
     cannot notice a reading that never came. A batch with fewer than 3
     readings gets no judgement (its report interval is not known yet, and an
     hourly reporter would trip the 30 min floor). Returns how many batches
@@ -1008,7 +1009,7 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
     now = now or datetime.now(timezone.utc)
     ref = _naive_utc(now)
     batches = (await db.execute(
-        select(Batch.id, Batch.device_id, Batch.readings_paused).where(
+        select(Batch.id, Batch.device_id, Batch.readings_paused, Batch.readings_pause_changed_at).where(
             Batch.status.in_(("fermenting", "conditioning")),
             Batch.deleted_at.is_(None),
             Batch.device_id.is_not(None),
@@ -1025,19 +1026,25 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
     )).scalars().all():
         orphan.cleared_at = now
     offline = 0
-    for batch_id, device_id, paused in batches:
+    for batch_id, device_id, paused, pause_changed in batches:
         stamps = [_naive_utc(t) for t in (await db.execute(
             select(Reading.timestamp)
             .where(Reading.batch_id == batch_id)
             .order_by(Reading.timestamp.desc())
             .limit(21)
         )).scalars().all()]
-        if len(stamps) < 3:
+        paused = paused and pause_changed is not None  # None: paused before the column existed
+        if paused:
+            limit = OFFLINE_MIN
+            age = ref - _naive_utc(pause_changed)
+        elif len(stamps) < 3:
             await _clear_alert(db, batch_id, AlertType.SENSOR_OFFLINE, now)
             continue
-        gaps = [a - b for a, b in zip(stamps, stamps[1:])]
-        limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * statistics.median(gaps))
-        age = ref - stamps[0]
+        else:
+            gaps = [a - b for a, b in zip(stamps, stamps[1:])]
+            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * statistics.median(gaps))
+            # Nothing is stored during a pause: count from Resume.
+            age = ref - max(stamps[0], _naive_utc(pause_changed or stamps[0]))
         # The temperature controller already raises a critical sensor_stale
         # alert for batches it controls; do not double up.
         stale = (await db.execute(
@@ -1047,7 +1054,7 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
                 FermentationAlert.cleared_at.is_(None),
             ).limit(1)
         )).first()
-        if age > limit and not stale:
+        if age > limit and (paused or not stale):
             offline += 1
             await _upsert_alert(
                 db=db,
@@ -1056,12 +1063,12 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
                 alert_type=AlertType.SENSOR_OFFLINE,
                 severity=AlertSeverity.WARNING,
                 message=(
-                    f"Readings are paused: none saved for {_format_age(age)}, and the heater and cooler "
-                    "are not controlled. Put the hydrometer in the beer, then press Resume."
+                    f"Readings are paused for {_format_age(age)}, and there is no temperature control. "
+                    "Put the hydrometer in the beer, then press Resume."
                     if paused else f"No reading from the hydrometer for {_format_age(age)}"
                 ),
                 context=json.dumps({
-                    "last_reading_at": stamps[0].isoformat() + "Z",
+                    "last_reading_at": stamps[0].isoformat() + "Z" if stamps else None,
                     "limit_minutes": round(limit.total_seconds() / 60),
                 }),
                 trigger_reading_id=None,

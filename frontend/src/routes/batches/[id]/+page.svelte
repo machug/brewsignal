@@ -294,10 +294,17 @@
 		if (!batch || pauseUpdating) return;
 
 		pauseUpdating = true;
+		statusError = null;
 		try {
 			batch = await updateBatch(batch.id, { readings_paused: !batch.readings_paused });
 		} catch (e) {
 			console.error('Failed to toggle pause:', e);
+			statusError = 'Pause or Resume gave an error. Check the state below and try again.';
+			try {
+				batch = await fetchBatch(batch.id); // the change can be saved although the answer got lost
+			} catch {
+				// keep the message above
+			}
 		} finally {
 			pauseUpdating = false;
 		}
@@ -307,7 +314,8 @@
 		if (!batch || heaterLoading) return;
 		heaterLoading = true;
 		try {
-			await setBatchHeaterOverride(batch.id, state, 60, deviceType);
+			const result = await setBatchHeaterOverride(batch.id, state, 60, deviceType);
+			statusError = result.success === false ? result.message : null;
 			// Reload control status
 			controlStatus = await fetchBatchControlStatus(batch.id);
 		} catch (e) {
@@ -578,7 +586,8 @@
 				</div>
 				<p class="paused-text">
 					Hydrometer readings are not being stored. Live readings still display but won't be saved to the fermentation history.
-					Temperature control of this batch is off too: the heater and cooler stay off until you resume. Put the hydrometer back in the beer first.
+					Temperature control of this batch is paused too. BrewSignal turns the heater and cooler off within about a minute, and keeps them off until you resume.
+					Before you resume, put the hydrometer back in the beer and give it a few minutes to reach the beer temperature.
 				</p>
 				<button type="button" class="resume-btn" onclick={handleTogglePause} disabled={pauseUpdating}>
 					{pauseUpdating ? 'Resuming...' : 'Resume Readings'}

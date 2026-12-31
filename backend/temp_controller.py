@@ -1229,8 +1229,12 @@ async def control_batch_temperature(
         _batch_overrides.pop(batch_id, None)
 
     def _override(kind: str) -> Optional[str]:
-        """Override of a device that this batch drives (a planning batch has no heater)."""
-        return overrides.get(kind, {}).get("state") if (heater_entity if kind == "heater" else cooler_entity) else None
+        """Override of a device that this batch drives (a planning batch has no heater).
+        Looked up again each time: it can change or end during a switch command."""
+        o = _batch_overrides.get(batch_id, {}).get(kind)
+        if not o or not (heater_entity if kind == "heater" else cooler_entity):
+            return None
+        return None if o.get("until") and _now() >= o["until"] else o.get("state")
 
     async def _turn_off_unneeded() -> None:
         """Turn off what runs and is not needed: an override decides, else the target (F7).
@@ -1262,19 +1266,19 @@ async def control_batch_temperature(
         # Automatic control turns nothing on. An "on" override respects the min-cycle and
         # only goes ahead once the opposite device is confirmed off.
         await _turn_off_unneeded()
-        for kind, entity, state, opposite, setter in (
-            ("heater", heater_entity, current_heater_state, current_cooler_state, set_heater_state_for_batch),
-            ("cooler", cooler_entity, current_cooler_state, current_heater_state, set_cooler_state_for_batch),
-        ):
-            # Asked again here: it can be cancelled while the OFF above is checked
-            if _override(kind) != "on" or state == "on":
-                continue
-            if opposite == "on":
-                logger.error(f"Batch {batch_id}: {kind} override 'on' skipped - the other device is not confirmed off")
-                continue
-            await setter(
-                router, entity, "on", db, batch_id, wort_temp, ambient_temp, target_temp, device_id
-            )
+        kind = next((k for k in ("heater", "cooler") if _override(k) == "on"), None)
+        if kind == "heater":
+            entity, state, setter = heater_entity, current_heater_state, set_heater_state_for_batch
+            other_entity, opposite = cooler_entity, current_cooler_state
+        else:
+            entity, state, setter = cooler_entity, current_cooler_state, set_cooler_state_for_batch
+            other_entity, opposite = heater_entity, current_heater_state
+        if kind is None or state == "on":
+            return
+        if other_entity and opposite != "off":
+            logger.error(f"Batch {batch_id}: {kind} override 'on' skipped - the other device is not confirmed off")
+            return
+        await setter(router, entity, "on", db, batch_id, wort_temp, ambient_temp, target_temp, device_id)
         return
 
     # Calculate thresholds (asymmetric hysteresis to prevent overshoot)

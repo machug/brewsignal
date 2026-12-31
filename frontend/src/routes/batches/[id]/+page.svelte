@@ -290,52 +290,70 @@
 		}
 	}
 
+	let pauseCount = 0; // so that an older answer does not undo a newer Pause or Resume
+
 	async function handleTogglePause() {
 		if (!batch || pauseUpdating) return;
 
 		pauseUpdating = true;
+		pauseCount++;
+		statusError = null;
 		try {
 			batch = await updateBatch(batch.id, { readings_paused: !batch.readings_paused });
 		} catch (e) {
 			console.error('Failed to toggle pause:', e);
+			try {
+				batch = await fetchBatch(batch.id); // the change can be saved although the answer got lost
+				statusError = 'Pause or Resume gave an error. Check the state below and try again.';
+			} catch {
+				statusError = 'Pause or Resume gave an error, and the state below can be wrong. Reload the page.';
+			}
 		} finally {
 			pauseUpdating = false;
 		}
 	}
 
-	async function handleOverride(deviceType: 'heater' | 'cooler', state: 'on' | 'off' | null) {
+	async function sendOverrides(devices: ('heater' | 'cooler')[], state: 'on' | 'off' | null) {
 		if (!batch || heaterLoading) return;
+		const id = batch.id;
+		const pauses = pauseCount;
 		heaterLoading = true;
+		statusError = null;
+		const errors: string[] = [];
+		for (const device of devices) {
+			try {
+				const result = await setBatchHeaterOverride(id, state, 60, device);
+				if (!result?.success) errors.push(`${device}: ${result?.message ?? 'not accepted'}`);
+			} catch (e) {
+				console.error('Failed to set override:', e);
+				errors.push(`${device}: ${e instanceof Error ? e.message : 'no answer'}`);
+			}
+		}
+		if (errors.length) statusError = `Manual setting gave an error. Check the state below. ${errors.join('. ')}`;
 		try {
-			await setBatchHeaterOverride(batch.id, state, 60, deviceType);
-			// Reload control status
-			controlStatus = await fetchBatchControlStatus(batch.id);
-		} catch (e) {
-			console.error('Failed to set override:', e);
+			// After an error also read the batch again: it can be paused in another window
+			const [status, fresh] = await Promise.allSettled([
+				fetchBatchControlStatus(id),
+				errors.length ? fetchBatch(id) : null
+			]);
+			if (status.status === 'fulfilled') controlStatus = status.value;
+			if (fresh.status === 'fulfilled' && fresh.value && pauses === pauseCount) batch = fresh.value;
+			if (status.status === 'rejected' || fresh.status === 'rejected') {
+				statusError = `${statusError ?? ''} The state below can be old. Reload the page.`.trim();
+			}
 		} finally {
 			heaterLoading = false;
 		}
 	}
 
+	const handleOverride = (deviceType: 'heater' | 'cooler', state: 'on' | 'off' | null) =>
+		sendOverrides([deviceType], state);
+
 	async function handleClearAllOverrides() {
-		if (!batch || heaterLoading) return;
-		heaterLoading = true;
-		try {
-			// Clear heater override if configured
-			if (batch.heater_entity_id) {
-				await setBatchHeaterOverride(batch.id, null, 60, 'heater');
-			}
-			// Clear cooler override if configured
-			if (batch.cooler_entity_id) {
-				await setBatchHeaterOverride(batch.id, null, 60, 'cooler');
-			}
-			// Reload control status
-			controlStatus = await fetchBatchControlStatus(batch.id);
-		} catch (e) {
-			console.error('Failed to clear overrides:', e);
-		} finally {
-			heaterLoading = false;
-		}
+		const devices: ('heater' | 'cooler')[] = [];
+		if (batch?.heater_entity_id) devices.push('heater');
+		if (batch?.cooler_entity_id) devices.push('cooler');
+		await sendOverrides(devices, null);
 	}
 
 	// WebSocket connection for live heater state updates
@@ -536,8 +554,8 @@
 						class:paused={batch.readings_paused}
 						onclick={handleTogglePause}
 						disabled={pauseUpdating}
-						title={batch.readings_paused ? 'Resume storing readings' : 'Pause storing readings'}
-						aria-label={batch.readings_paused ? 'Resume readings' : 'Pause readings'}
+						title={batch.readings_paused ? 'Resume readings and temperature control' : 'Pause readings and temperature control'}
+						aria-label={batch.readings_paused ? 'Resume readings and temperature control' : 'Pause readings and temperature control'}
 					>
 						{#if batch.readings_paused}
 							<svg class="btn-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -578,6 +596,8 @@
 				</div>
 				<p class="paused-text">
 					Hydrometer readings are not being stored. Live readings still display but won't be saved to the fermentation history.
+					Temperature control of this batch is paused too. BrewSignal turns the heater and cooler off within about a minute, and keeps them off until you resume.
+					Put the hydrometer back in the beer before you resume. Temperature control starts again about 5 minutes later, with a new reading.
 				</p>
 				<button type="button" class="resume-btn" onclick={handleTogglePause} disabled={pauseUpdating}>
 					{pauseUpdating ? 'Resuming...' : 'Resume Readings'}

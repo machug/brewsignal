@@ -5,7 +5,7 @@ import pytest
 from backend import temp_controller as tc
 from backend.routers import control as control_router
 from backend.tests.test_temp_controller_safety import (  # noqa: F401
-    COOLER, HEATER, FakeRouter, clean_state, clock, make_batch,
+    COOLER, HEATER, FakeRouter, clean_state, clock, make_batch, set_reading,
 )
 
 
@@ -72,3 +72,59 @@ async def test_redundant_manual_on_keeps_max_on_clock(test_db, clock):
     clock.advance(minutes=180)
     await tc.manual_switch(router, test_db, HEATER, "heater", "on")
     assert tc._entity_state[HEATER]["on_since"] == started
+
+
+@pytest.mark.asyncio
+async def test_nothing_turns_on_by_hand_while_readings_are_paused(test_db, clock, client):
+    b = await make_batch(test_db)
+    b.readings_paused = True
+    await test_db.commit()
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    old = await make_batch(test_db, name="old", status="completed")
+    for batch_id in (None, b.id, old.id):
+        ok, msg = await tc.manual_switch(router, test_db, HEATER, "heater", "on", batch_id=batch_id)
+        assert not ok and "paused" in msg and router.ons() == []
+
+    from backend.tests.test_release_switches import enable_control
+    await enable_control(test_db)
+    body = {"batch_id": b.id, "device_type": "cooler", "state": "on"}
+    r = (await client.post("/api/control/override", json=body)).json()
+    assert not r["success"] and "Resume" in r["message"]
+    assert (await client.post("/api/control/override", json={**body, "state": "off"})).json()["success"]
+
+    # Pause during the OFF of the other device
+    b.readings_paused = False
+    await test_db.commit()
+    router.states[COOLER] = "on"
+    real = router.set_state
+
+    async def pause_meanwhile(entity, state):
+        b.readings_paused = True
+        await test_db.commit()
+        return await real(entity, state)
+
+    router.set_state = pause_meanwhile
+    ok, msg = await tc.manual_switch(router, test_db, HEATER, "heater", "on")
+    assert not ok and "paused" in msg and router.states == {HEATER: "off", COOLER: "off"}
+    router.set_state = real
+
+    b.readings_paused, b.readings_pause_changed_at = False, clock()
+    await test_db.commit()
+    set_reading(clock, 26.0)  # from before Resume
+    assert not (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]
+    clock.advance(minutes=6)
+    set_reading(clock, 15.0)
+    assert (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]
+
+
+@pytest.mark.asyncio
+async def test_manual_on_after_a_pause_without_a_hydrometer(test_db, clock):
+    """No reading will come, so only the 5 minutes count."""
+    b = await make_batch(test_db, device=None)
+    b.readings_pause_changed_at = clock()
+    await test_db.commit()
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    clock.advance(minutes=5)
+    assert not (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]
+    clock.advance(seconds=1)
+    assert (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]

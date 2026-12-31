@@ -1594,3 +1594,26 @@ async def test_override_that_ends_while_the_fridge_off_is_checked(test_db, clock
     monkeypatch.setattr(router, "set_state", set_state)
     await one_loop(monkeypatch, test_db, router)
     assert (router.states[HEATER], router.states[COOLER]) == ("off", "off")
+
+
+@pytest.mark.asyncio
+async def test_a_paused_batch_does_not_give_the_fridge_to_idle_mode(client, test_db, clock, monkeypatch):
+    """F5: beer ferments, so idle mode must not cool it to 4 C."""
+    await enable_control(test_db, **IDLE)
+    b = await make_batch(test_db)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 26.0)
+    await chamber(test_db, clock, 20.0)
+    woken = []
+    monkeypatch.setattr(tc, "_trigger_immediate_check", lambda: woken.append(1))
+    b.rest_below_since = clock()
+    await test_db.commit()
+    assert (await client.put(f"/api/batches/{b.id}", json={"readings_paused": True})).status_code == 200
+    await test_db.refresh(b)
+    assert woken and b.rest_below_since is None  # the hold of the rest rule starts again too
+    since = b.readings_pause_changed_at
+    assert (await client.put(f"/api/batches/{b.id}", json={"readings_paused": True})).status_code == 200
+    await test_db.refresh(b)
+    assert b.readings_pause_changed_at == since and len(woken) == 1  # no change, no new pause
+    await one_loop(monkeypatch, test_db, router)
+    assert ("switch.beer_cooling", "on") not in router.calls and router.states == {HEATER: "off", COOLER: "off"}

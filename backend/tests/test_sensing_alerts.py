@@ -164,6 +164,67 @@ async def test_offline_limit_scales_for_slow_reporters(test_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [0, 10])
+async def test_a_forgotten_pause_gives_a_reminder(test_db, client, monkeypatch, stored):
+    """30 min after Pause, however often readings are stored, and again for the next pause."""
+    pushed = []
+    monkeypatch.setattr("backend.services.push.notify_soon", lambda title, message, url: pushed.append(message))
+    batch = await _batch(test_db)
+    now = datetime.now(timezone.utc)
+    for i in range(stored):  # 15 min apart: the offline limit is 90 min
+        test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
+                            timestamp=now - timedelta(minutes=15 * i)))
+    for alert_type in (AlertType.SENSOR_STALE, AlertType.SENSOR_OFFLINE):
+        test_db.add(FermentationAlert(batch_id=batch.id, alert_type=alert_type, severity="critical", message="old"))
+    await test_db.commit()
+
+    async def pause(on):
+        r = await client.put(f"/api/batches/{batch.id}", json={"readings_paused": on})
+        assert r.status_code == 200 and r.json()["readings_paused"] is on
+        await test_db.rollback()  # the end of a request: what was not committed is lost
+        await test_db.refresh(batch)
+        assert await _active(test_db, batch) == {}
+
+    for n in (1, 2):
+        await pause(True)
+        assert await check_offline_sensors(test_db, now=now + timedelta(minutes=25)) == 0
+        for minutes in (35, 40):
+            assert await check_offline_sensors(test_db, now=now + timedelta(minutes=minutes)) == 1
+        assert len(pushed) == n and pushed[-1].startswith("Readings are paused")
+        await pause(False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields, stale, expected", [
+    ({"readings_pause_changed_at": T0}, True, 1),                     # the reminder comes also with sensor_stale up
+    ({"readings_pause_changed_at": T0, "device_id": None}, False, 1),  # no hydrometer: the page has the button too
+    ({}, False, 0),                                                    # paused before the column existed
+])
+async def test_reminder_edge_cases(test_db, fields, stale, expected):
+    batch = await _batch(test_db)
+    batch.readings_paused = True
+    for k, v in fields.items():
+        setattr(batch, k, v)
+    if stale:
+        test_db.add(FermentationAlert(batch_id=batch.id, alert_type=AlertType.SENSOR_STALE,
+                                      severity="critical", message="stale"))
+    await test_db.flush()
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=35)) == expected
+
+
+@pytest.mark.asyncio
+async def test_offline_counts_from_resume(test_db):
+    batch = await _batch(test_db)
+    for i in range(3):
+        test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
+                            timestamp=T0 - timedelta(minutes=5 * i)))
+    batch.readings_pause_changed_at = T0 + timedelta(hours=2)
+    await test_db.flush()
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(hours=2, minutes=25)) == 0
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(hours=2, minutes=35)) == 1
+
+
+@pytest.mark.asyncio
 async def test_offline_defers_to_controller_stale_alert(test_db):
     batch = await _batch(test_db)
     for i in range(3):

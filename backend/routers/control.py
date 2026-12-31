@@ -381,6 +381,15 @@ async def set_override(request: OverrideRequest, db: AsyncSession = Depends(get_
             batch_id=request.batch_id
         )
 
+    if request.state == "on" and batch.readings_paused and batch.status in ("fermenting", "conditioning"):
+        return OverrideResponse(
+            success=False,
+            message="Readings are paused, so the heater and cooler stay off. Press Resume first.",
+            override_state=None,
+            override_until=None,
+            batch_id=request.batch_id
+        )
+
     success = set_manual_override(
         state=request.state,
         duration_minutes=request.duration_minutes,

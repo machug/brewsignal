@@ -597,8 +597,12 @@ async def update_batch(
         # fired stays fired, so re-saving the batch cannot undo a later cold crash.
         batch.rest_fired_at = batch.rest_below_since = batch.rest_confirmed_at = batch.rest_hold_trigger_sg = None
     # Reading control
-    if update.readings_paused is not None:
+    pause_changed = update.readings_paused is not None and update.readings_paused != batch.readings_paused
+    if pause_changed:
         batch.readings_paused = update.readings_paused
+        batch.readings_pause_changed_at = datetime.now(timezone.utc)
+        # The rest rule needs an unbroken hold
+        batch.rest_below_since = batch.rest_confirmed_at = batch.rest_hold_trigger_sg = None
     # Timer state
     if update.timer_phase is not None:
         batch.timer_phase = update.timer_phase
@@ -645,12 +649,18 @@ async def update_batch(
     # After the commit above: a query here would flush early and turn an
     # equipment conflict into a 500.
     from ..services.alert_service import AlertType, _clear_alert, end_crash_ready
-    from ..temp_controller import REST_MIN_ACTIVE_TARGET_C
+    from ..temp_controller import REST_MIN_ACTIVE_TARGET_C, _trigger_immediate_check
+    if pause_changed:
+        _trigger_immediate_check()  # first: nothing below may keep the switches on
     now = datetime.now(timezone.utc)
     cleared = False
+    if pause_changed:
+        # Both are judged again from now on; a forgotten pause gets its own reminder.
+        for alert_type in (AlertType.SENSOR_STALE, AlertType.SENSOR_OFFLINE):
+            cleared = await _clear_alert(db, batch_id, alert_type, now) or cleared
     if batch.rest_trigger_percent is None or batch.status != "fermenting":
         # The controller only clears this warning for batches it still drives.
-        cleared = await _clear_alert(db, batch_id, AlertType.REST_BLOCKED, now)
+        cleared = await _clear_alert(db, batch_id, AlertType.REST_BLOCKED, now) or cleared
     if batch.status != "fermenting" or (
         batch.temp_target is not None and batch.temp_target < REST_MIN_ACTIVE_TARGET_C
     ):

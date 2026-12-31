@@ -474,7 +474,7 @@ async def pair_device(
     from ..state import latest_readings, update_reading
     from ..websocket import manager
     if device_id in latest_readings:
-        reading = latest_readings[device_id].copy()
+        reading = {"received_at": None, **latest_readings[device_id]}  # not a new reading
         reading["paired"] = True
         update_reading(device_id, reading)
         await manager.broadcast(reading)
@@ -503,7 +503,7 @@ async def unpair_device(
     from ..state import latest_readings, update_reading
     from ..websocket import manager
     if device_id in latest_readings:
-        reading = latest_readings[device_id].copy()
+        reading = {"received_at": None, **latest_readings[device_id]}  # not a new reading
         reading["paired"] = False
         update_reading(device_id, reading)
         await manager.broadcast(reading)

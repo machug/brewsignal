@@ -97,7 +97,10 @@
 	<div class="info-section">
 		<!-- Active Alerts Card (only show during fermentation/conditioning) -->
 		{#if batch.status === 'fermenting' || batch.status === 'conditioning'}
-			<BatchAlertsCard batchId={batch.id} {batch} onBatchUpdate={(b) => onBatchUpdate?.(b)} />
+			{#key batch.readings_paused}
+				<!-- Pause and Resume clear alerts: load them again -->
+				<BatchAlertsCard batchId={batch.id} {batch} onBatchUpdate={(b) => onBatchUpdate?.(b)} />
+			{/key}
 		{#if dryHopDoneAt}
 			<p class="dry-hop-done">Dry hopped {formatWhen(dryHopDoneAt)}</p>
 		{/if}

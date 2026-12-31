@@ -297,7 +297,7 @@ async def log_control_event(
     device_id: Optional[str],
     batch_id: Optional[int] = None,
 ) -> None:
-    """Log a control event to the database."""
+    """Log a control event to the database. Never raises: the next switch command must still go out."""
     event = ControlEvent(
         action=action,
         wort_temp=wort_temp,
@@ -306,8 +306,15 @@ async def log_control_event(
         device_id=device_id,
         batch_id=batch_id,
     )
-    db.add(event)
-    await db.commit()
+    try:
+        db.add(event)
+        await db.commit()
+    except Exception as e:
+        logger.error(f"Could not log control event {action}: {e}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
 
     # Broadcast event via WebSocket
     await ws_manager.broadcast_json({
@@ -1113,9 +1120,8 @@ async def control_batch_temperature(
     # Read real device state, track continuous on-time, enforce max-on.
     # NOTE: the sync updates our cache but never resets last_switch, so external
     # (manual HA) toggles do not bypass the min-cycle protection.
-    current_heater_state = current_cooler_state = None
-    tripped = False
-    unavailable = False
+    tripped = set()
+    unavailable = set()
     for kind, entity, states in (
         ("heater", heater_entity, _batch_heater_states),
         ("cooler", cooler_entity, _batch_cooler_states),
@@ -1128,23 +1134,26 @@ async def control_batch_temperature(
         if actual is None:
             # Keep going: the other device's max-on must still be enforced
             logger.warning(f"Batch {batch_id}: {kind.capitalize()} entity {entity} is unavailable")
-            unavailable = True
+            unavailable.add(kind)
             continue
         states.setdefault(batch_id, {})["state"] = actual
         if exceeded:
-            tripped = True
+            tripped.add(kind)
             msg = _trip_message(f"Batch {batch_id}", kind, entity, exceeded)
             logger.error(msg)
             await _start_lockout(db, entity)
             await _ensure_batch_off(router, db, batch_id, kind, entity, wort_temp, ambient_temp, target_temp, device_id)
             await _raise_alert(db, batch, AlertType.MAX_ON_EXCEEDED, msg)
-    if tripped or unavailable:
-        return  # cannot safely control with an unavailable or just-tripped entity
-    await _clear_batch_alert(db, batch_id, AlertType.MAX_ON_EXCEEDED)
+    if not (tripped or unavailable):
+        await _clear_batch_alert(db, batch_id, AlertType.MAX_ON_EXCEEDED)
 
-    # Re-read from the cache (an off above may have changed it)
-    current_heater_state = _batch_heater_states.get(batch_id, {}).get("state") if heater_entity else None
-    current_cooler_state = _batch_cooler_states.get(batch_id, {}).get("state") if cooler_entity else None
+    # Re-read from the cache: a manual switch during the awaits above may have changed
+    # it. None = no such device, it cannot be read, or it already got its OFF above.
+    def _cached(kind: str, entity: Optional[str], states: dict) -> Optional[str]:
+        return states.get(batch_id, {}).get("state") if entity and kind not in tripped | unavailable else None
+
+    current_heater_state = _cached("heater", heater_entity, _batch_heater_states)
+    current_cooler_state = _cached("cooler", cooler_entity, _batch_cooler_states)
 
     async def _turn_off_cooler(force: bool = False) -> None:
         nonlocal current_cooler_state
@@ -1161,6 +1170,32 @@ async def control_batch_temperature(
             wort_temp, ambient_temp, target_temp, device_id, force=force,
         ):
             current_heater_state = "off"
+
+    def _override_state(kind: str) -> Optional[str]:
+        o = _batch_overrides.get(batch_id, {}).get(kind)
+        return None if not o or (o.get("until") and _now() > o["until"]) else o.get("state")
+
+    async def _stop_at_target() -> None:
+        """Turn off what runs past the target, also when the other device is offline,
+        tripped or overridden (F7). An overridden device is left to its override."""
+        if current_heater_state == "on" and not _override_state("heater") and wort_temp >= round(target_temp, 1):
+            await _turn_off_heater()
+        if current_cooler_state == "on" and not _override_state("cooler") and wort_temp <= round(target_temp, 1):
+            await _turn_off_cooler()
+
+    if tripped or unavailable:
+        # Nothing is turned on with an unavailable or just-tripped entity
+        for kind, entity, state, turn_off in (
+            ("heater", heater_entity, current_heater_state, _turn_off_heater),
+            ("cooler", cooler_entity, current_cooler_state, _turn_off_cooler),
+        ):
+            # Unreadable: OFF each pass until one works, which closes the record
+            if entity and _override_state(kind) == "off" and (
+                state == "on" or (kind in unavailable and (await _entity(db, entity))["on_since"] is not None)
+            ):
+                await turn_off(force=True)
+        await _stop_at_target()
+        return
 
     # Manual overrides. 'off' bypasses min-cycle (safe direction); 'on' does not,
     # and only goes ahead once the opposite device is confirmed off.
@@ -1207,8 +1242,9 @@ async def control_batch_temperature(
                     else:
                         logger.error(f"Batch {batch_id}: cooler override 'on' skipped - heater not confirmed off")
 
-        # If either override is active, skip automatic control
+        # If either override is active, automatic control turns nothing on
         if heater_override or cooler_override:
+            await _stop_at_target()
             return
 
     # Calculate thresholds (asymmetric hysteresis to prevent overshoot)
@@ -1484,8 +1520,8 @@ async def control_chamber_idle(
 
     # Sync cached idle state with actual device state; enforce max-on for every
     # configured entity before any early return.
-    tripped = False
-    unavailable = False
+    tripped = set()
+    unavailable = set()
     reads_on = set()
     for kind, entity, states in (
         ("heater", heater_entity, _idle_heater_state),
@@ -1496,7 +1532,8 @@ async def control_chamber_idle(
         actual, exceeded = await _observe_entity(router, db, entity, kind, chamber_temp, source="chamber")
         if actual is None:
             logger.warning(f"Chamber idle: {kind.capitalize()} entity {entity} is unavailable")
-            unavailable = True
+            unavailable.add(kind)
+            states["state"] = None
             continue
         if states.get("state") != actual:
             logger.debug(f"Chamber idle: Syncing {kind} cache: {states.get('state')} -> {actual}")
@@ -1504,20 +1541,33 @@ async def control_chamber_idle(
         if actual == "on":
             reads_on.add(kind)
         if exceeded:
-            tripped = True
+            tripped.add(kind)
             logger.error(_trip_message("Chamber idle", kind, entity, exceeded))
             await _start_lockout(db, entity)
             await _idle_set(kind, entity, "off", force=True)
 
-    # An unavailable device may still be physically on, so with the opposite
-    # state unconfirmed nothing is turned on (same as batch control). A device
-    # that reads 'on' is still turned off at the target.
-    if unavailable and not tripped:
-        if "heater" in reads_on and chamber_temp >= round(target_temp, 1):
-            await _idle_set("heater", heater_entity, "off")
-        if "cooler" in reads_on and chamber_temp <= round(target_temp, 1):
-            await _idle_set("cooler", cooler_entity, "off")
+    # An unavailable device may still be physically on, so the heater is not turned
+    # on with an unconfirmed cooler. A device that reads 'on' is still turned off at
+    # the target. The fridge must stay cold while nothing ferments, so an offline
+    # heater plug does not stop the fridge from starting (F7). It gets an OFF if its
+    # record says that it was on.
     if tripped or unavailable:
+        running = reads_on - tripped  # a tripped device already got its OFF above
+        if "heater" in running and chamber_temp >= round(target_temp, 1):
+            await _idle_set("heater", heater_entity, "off")
+        if "cooler" in running and chamber_temp <= round(target_temp, 1):
+            await _idle_set("cooler", cooler_entity, "off")
+        if (
+            "heater" in unavailable and chamber_temp >= round(target_temp, 1)
+            and (await _entity(db, heater_entity))["on_since"] is not None
+        ):
+            await _idle_set("heater", heater_entity, "off", force=True)  # again next pass if it fails
+        if (
+            not tripped and cooler_entity and "cooler" not in reads_on | unavailable
+            and chamber_temp > round(target_temp, 1)
+            and chamber_temp >= round(target_temp + hysteresis, 1)
+        ):
+            await _idle_set("cooler", cooler_entity, "on")
         return
 
     current_heater = _idle_heater_state.get("state") if heater_entity else None

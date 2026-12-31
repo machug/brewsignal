@@ -105,3 +105,11 @@ async def client(test_db: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
 
     # Clean up
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def fast_switch_read_back(monkeypatch):
+    """No waits between the reads after a switch command, and no ON holds from another test."""
+    from backend import temp_controller
+    monkeypatch.setattr(temp_controller, "READBACK_DELAYS", (0, 0, 0))
+    temp_controller._no_on_until.clear()

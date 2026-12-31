@@ -455,6 +455,7 @@ async def _set_entity_state(
         if ent["fail_until"] is not None and now < ent["fail_until"]:
             logger.debug(f"{entity_id}: not retrying 'on' - backing off after a failed command")
             return False
+        ent["failed_off"] = None  # a new run
     else:
         _no_on_until[name] = now + timedelta(minutes=MIN_CYCLE_MINUTES)  # also while the reads below wait
 
@@ -682,10 +683,12 @@ async def _observe_entity(
                 trip = "no_progress"
         if dirty:
             await _persist_entity(db, entity_id)
-    elif state == "off" and (ent["on_since"] is not None or ent["ref_at"] is not None):
-        ent["on_since"] = ent["failed_off"] = None
-        ent["ref_temp"] = ent["ref_at"] = ent["ref_source"] = None
-        await _persist_entity(db, entity_id)
+    elif state == "off":
+        ent["failed_off"] = None
+        if ent["on_since"] is not None or ent["ref_at"] is not None:
+            ent["on_since"] = None
+            ent["ref_temp"] = ent["ref_at"] = ent["ref_source"] = None
+            await _persist_entity(db, entity_id)
     return state, trip
 
 
@@ -1219,7 +1222,7 @@ async def control_batch_temperature(
 
     overrides = _batch_overrides.get(batch_id, {})
     for kind, o in list(overrides.items()):
-        if o.get("until") and _now() > o["until"]:
+        if o.get("until") and _now() >= o["until"]:
             logger.info(f"Batch {batch_id}: {kind.capitalize()} override expired, returning to auto mode")
             del overrides[kind]
     if not overrides:
@@ -1229,21 +1232,21 @@ async def control_batch_temperature(
         """Override of a device that this batch drives (a planning batch has no heater)."""
         return overrides.get(kind, {}).get("state") if (heater_entity if kind == "heater" else cooler_entity) else None
 
-    async def _turn_off_unneeded(force: bool = False) -> None:
+    async def _turn_off_unneeded() -> None:
         """Turn off what runs and is not needed: an override decides, else the target (F7).
-        "Runs" is: it reads on, or it cannot be read and its record is open (no OFF confirmed)."""
+        "Runs" is: it reads on, or it cannot be read and its record is open (no OFF confirmed).
+        Only a fridge at its target waits for its minimum run (compressor)."""
         for kind, other, entity, state, turn_off, past_target in (
             ("heater", "cooler", heater_entity, current_heater_state, _turn_off_heater,
              wort_temp >= round(target_temp, 1)),
             ("cooler", "heater", cooler_entity, current_cooler_state, _turn_off_cooler,
              wort_temp <= round(target_temp, 1)),
         ):
-            own = _override(kind)
-            manual = own == "off" or _override(other) == "on"
-            if not manual and (own == "on" or not past_target):
+            manual = _override(kind) == "off" or _override(other) == "on"
+            if not manual and (_override(kind) == "on" or not past_target):
                 continue
             if state == "on" or (kind in unavailable and (await _entity(db, entity))["on_since"] is not None):
-                await turn_off(force=force or manual)
+                await turn_off(force=manual or kind == "heater")
 
     both_run = current_heater_state == current_cooler_state == "on"
     if both_run:
@@ -1252,60 +1255,27 @@ async def control_batch_temperature(
         logger.error(f"Batch {batch_id}: heater and cooler both run, turning off what is not needed")
     if tripped or unavailable or both_run:
         # Nothing is turned on in this pass
-        await _turn_off_unneeded(force=both_run)
+        await _turn_off_unneeded()
         return
 
-    # Manual overrides. 'off' bypasses min-cycle (safe direction); 'on' does not,
-    # and only goes ahead once the opposite device is confirmed off.
-    if batch_id in _batch_overrides:
-        override = _batch_overrides[batch_id]
-
-        heater_override = override.get("heater")
-        if heater_override:
-            override_until = heater_override.get("until")
-            if override_until and _now() > override_until:
-                logger.info(f"Batch {batch_id}: Heater override expired, returning to auto mode")
-                del _batch_overrides[batch_id]["heater"]
-            else:
-                desired_state = heater_override.get("state")
-                if heater_entity and current_heater_state != desired_state:
-                    if desired_state == "on" and cooler_entity and current_cooler_state != "off":
-                        await _turn_off_cooler(force=True)
-                    if desired_state == "off" or not cooler_entity or current_cooler_state == "off":
-                        if await set_heater_state_for_batch(
-                            router, heater_entity, desired_state, db, batch_id,
-                            wort_temp, ambient_temp, target_temp, device_id, force=(desired_state == "off")
-                        ):
-                            current_heater_state = desired_state
-                    else:
-                        logger.error(f"Batch {batch_id}: heater override 'on' skipped - cooler not confirmed off")
-
-        cooler_override = override.get("cooler")
-        if cooler_override:
-            override_until = cooler_override.get("until")
-            if override_until and _now() > override_until:
-                logger.info(f"Batch {batch_id}: Cooler override expired, returning to auto mode")
-                del _batch_overrides[batch_id]["cooler"]
-            else:
-                desired_state = cooler_override.get("state")
-                if cooler_entity and current_cooler_state != desired_state:
-                    if desired_state == "on" and heater_entity and current_heater_state != "off":
-                        await _turn_off_heater(force=True)
-                    if desired_state == "off" or not heater_entity or current_heater_state == "off":
-                        if await set_cooler_state_for_batch(
-                            router, cooler_entity, desired_state, db, batch_id,
-                            wort_temp, ambient_temp, target_temp, device_id, force=(desired_state == "off")
-                        ):
-                            current_cooler_state = desired_state
-                    else:
-                        logger.error(f"Batch {batch_id}: cooler override 'on' skipped - heater not confirmed off")
-
-        # If either override is active, automatic control turns nothing on. With an "on"
-        # override the other device already got its OFF above.
-        if heater_override or cooler_override:
-            if "on" not in (_override("heater"), _override("cooler")):
-                await _turn_off_unneeded()
-            return
+    if _override("heater") or _override("cooler"):
+        # Automatic control turns nothing on. An "on" override respects the min-cycle and
+        # only goes ahead once the opposite device is confirmed off.
+        await _turn_off_unneeded()
+        for kind, entity, state, opposite, setter in (
+            ("heater", heater_entity, current_heater_state, current_cooler_state, set_heater_state_for_batch),
+            ("cooler", cooler_entity, current_cooler_state, current_heater_state, set_cooler_state_for_batch),
+        ):
+            # Asked again here: it can be cancelled while the OFF above is checked
+            if _override(kind) != "on" or state == "on":
+                continue
+            if opposite == "on":
+                logger.error(f"Batch {batch_id}: {kind} override 'on' skipped - the other device is not confirmed off")
+                continue
+            await setter(
+                router, entity, "on", db, batch_id, wort_temp, ambient_temp, target_temp, device_id
+            )
+        return
 
     # Calculate thresholds (asymmetric hysteresis to prevent overshoot)
     # Turn ON at target ± hysteresis, turn OFF at target (not target ± hysteresis)
@@ -1495,9 +1465,11 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
         for entity in ours:
             if entity.removeprefix("ha://") in kept:
                 continue
+            name = entity.removeprefix("ha://")
             before = state = await _read_state(router, entity)
             if state != "off":
                 logger.warning(f"{entity}: no batch or idle mode controls it any more, turning it off")
+                _no_on_until[name] = _now() + timedelta(minutes=MIN_CYCLE_MINUTES)  # also while the reads below wait
                 try:
                     await router.set_state(entity, "off")
                 except Exception as e:
@@ -1505,10 +1477,14 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
                 state = await _read_back(router, entity, "off")
             if state == "off":
                 ent = await _entity(db, entity)
-                ent.update(last_switch=_now(), on_since=None, ref_temp=None, ref_at=None, ref_source=None)
+                ent.update(last_switch=_now(), on_since=None, failed_off=None,
+                           ref_temp=None, ref_at=None, ref_source=None)
+                _no_on_until.pop(name, None)
                 await _persist_entity(db, entity)
             else:
-                _no_on_until[entity.removeprefix("ha://")] = _now() + timedelta(minutes=MIN_CYCLE_MINUTES)
+                _no_on_until[name] = _now() + timedelta(minutes=MIN_CYCLE_MINUTES)
+                if entity in _entity_state:  # not loaded here: a failed load would hide the open record
+                    _entity_state[entity]["failed_off"] = state or "unreadable"
             if state != "off" and "on" in (before, state):
                 logger.error(f"{entity}: still on after OFF, will try again")
                 hold = True
@@ -1619,7 +1595,7 @@ async def control_chamber_idle(
             ("cooler", cooler_entity, chamber_temp <= round(target_temp, 1)),
         ):
             if past_target and kind in running:
-                await _idle_set(kind, entity, "off")
+                await _idle_set(kind, entity, "off", force=kind == "heater")
             elif past_target and kind in unavailable and (await _entity(db, entity))["on_since"] is not None:
                 # again next pass if it fails; the fridge keeps its 5 min minimum run
                 await _idle_set(kind, entity, "off", force=kind == "heater")
@@ -1642,7 +1618,7 @@ async def control_chamber_idle(
         if chamber_temp >= round(target_temp, 1):
             await _idle_set("heater", heater_entity, "off", force=True)
         if chamber_temp <= round(target_temp, 1):
-            await _idle_set("cooler", cooler_entity, "off", force=True)
+            await _idle_set("cooler", cooler_entity, "off")
         return
 
     # Asymmetric hysteresis thresholds (same logic as control_batch_temperature)

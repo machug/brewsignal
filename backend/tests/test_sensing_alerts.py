@@ -164,6 +164,20 @@ async def test_offline_limit_scales_for_slow_reporters(test_db):
 
 
 @pytest.mark.asyncio
+async def test_a_forgotten_pause_gives_a_reminder(test_db):
+    batch = await _batch(test_db)
+    batch.readings_paused = True
+    for i in range(3):
+        test_db.add(Reading(batch_id=batch.id, device_id="BLUE", sg_calibrated=1.040,
+                            timestamp=T0 - timedelta(minutes=5 * i)))
+    await test_db.flush()
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=25)) == 0
+    assert await check_offline_sensors(test_db, now=T0 + timedelta(minutes=35)) == 1
+    alert = (await test_db.execute(select(FermentationAlert))).scalar_one()
+    assert alert.message.startswith("Readings are paused") and "Resume" in alert.message
+
+
+@pytest.mark.asyncio
 async def test_offline_defers_to_controller_stale_alert(test_db):
     batch = await _batch(test_db)
     for i in range(3):

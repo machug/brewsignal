@@ -536,8 +536,8 @@
 						class:paused={batch.readings_paused}
 						onclick={handleTogglePause}
 						disabled={pauseUpdating}
-						title={batch.readings_paused ? 'Resume storing readings' : 'Pause storing readings'}
-						aria-label={batch.readings_paused ? 'Resume readings' : 'Pause readings'}
+						title={batch.readings_paused ? 'Resume readings and temperature control' : 'Pause readings and temperature control'}
+						aria-label={batch.readings_paused ? 'Resume readings and temperature control' : 'Pause readings and temperature control'}
 					>
 						{#if batch.readings_paused}
 							<svg class="btn-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -578,6 +578,7 @@
 				</div>
 				<p class="paused-text">
 					Hydrometer readings are not being stored. Live readings still display but won't be saved to the fermentation history.
+					Temperature control of this batch is off too: the heater and cooler stay off until you resume. Put the hydrometer back in the beer first.
 				</p>
 				<button type="button" class="resume-btn" onclick={handleTogglePause} disabled={pauseUpdating}>
 					{pauseUpdating ? 'Resuming...' : 'Resume Readings'}

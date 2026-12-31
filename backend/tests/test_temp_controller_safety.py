@@ -138,6 +138,56 @@ async def test_stale_sensor_turns_both_off_and_resumes(test_db, clock):
 
 
 @pytest.mark.asyncio
+async def test_paused_readings_turn_both_off_and_resume(test_db, clock):
+    """F5: the hydrometer is on the bench at 26 C, the beer is not."""
+    b = await make_batch(test_db)
+    b.readings_paused = True
+    await test_db.commit()
+    router = FakeRouter({HEATER: "on", COOLER: "off"})
+    set_reading(clock, 26.0)
+    tc.set_manual_override("on", batch_id=b.id, device_type="cooler")
+
+    for _ in range(3):
+        await cycle(router, test_db, b)
+        clock.advance(minutes=6)
+        set_reading(clock, 26.0)
+
+    assert router.states == {HEATER: "off", COOLER: "off"}
+    assert router.ons() == []
+    assert await active_alerts(test_db, b.id) == []
+
+    tc.set_manual_override(None, batch_id=b.id, device_type="cooler")
+    b.readings_paused = False
+    await test_db.commit()
+    await cycle(router, test_db, b)
+    assert router.ons() == [(COOLER, "on")]
+
+
+@pytest.mark.asyncio
+async def test_pause_replaces_the_stale_alert(test_db, clock):
+    b = await make_batch(test_db)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await cycle(router, test_db, b)
+    assert await active_alerts(test_db, b.id) == ["sensor_stale"]
+    b.readings_paused = True
+    await test_db.commit()
+    await cycle(router, test_db, b)
+    assert await active_alerts(test_db, b.id) == []
+
+
+@pytest.mark.asyncio
+async def test_old_pause_flag_does_not_stop_chilling_a_planned_batch(test_db, clock):
+    """A planned batch has no Resume button."""
+    b = await make_batch(test_db, status="planning")
+    b.readings_paused = True
+    await test_db.commit()
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 26.0)
+    await cycle(router, test_db, b)
+    assert router.ons() == [(COOLER, "on")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reading", [
     None,                                                        # no reading at all
     {"temp": 15.0},                                              # no timestamp

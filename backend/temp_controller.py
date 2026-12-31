@@ -1127,9 +1127,9 @@ async def control_batch_temperature(
     - Heating is disabled to prevent accidentally warming the wort
     - A "pitch_ready" WebSocket notification is sent when target is reached
 
-    Safety (tilt_ui-f50x): stale/missing sensor -> both off + alert; max
-    continuous on-time -> off + lockout + alert; a device is only turned on
-    when the opposite device is confirmed off.
+    Safety (tilt_ui-f50x): stale/missing sensor -> both off + alert; readings
+    paused -> both off; max continuous on-time -> off + lockout + alert; a device
+    is only turned on when the opposite device is confirmed off.
     """
     batch_id = batch.id
     device_id = batch.device_id
@@ -1149,19 +1149,25 @@ async def control_batch_temperature(
     hysteresis = batch.temp_hysteresis if batch.temp_hysteresis is not None else global_hysteresis
 
     # Stale-sensor guard: never act on a missing, old or untrustworthy reading
-    # (includes the reading cache reloaded from disk at startup).
+    # (includes the reading cache reloaded from disk at startup). Paused readings are
+    # not trusted either: the hydrometer may be out of the beer (F5). The pause button
+    # exists only from fermenting on, so a flag left on a planned batch does not count.
     wort_temp = get_device_temp(device_id) if device_id else None
     age = get_device_reading_age(device_id) if device_id else None
-    if wort_temp is None or age is None or age > _stale_limit(device_id):
+    paused = batch.readings_paused and not is_chilling_mode
+    if paused or wort_temp is None or age is None or age > _stale_limit(device_id):
+        for kind, entity in (("heater", heater_entity), ("cooler", cooler_entity)):
+            if entity:
+                await _ensure_batch_off(router, db, batch_id, kind, entity, wort_temp, ambient_temp, target_temp, device_id)
+        if paused:  # the page says so; check_offline_sensors reminds after 30 min
+            await _clear_batch_alert(db, batch_id, AlertType.SENSOR_STALE)
+            return
         age_txt = "missing" if age is None else f"{age.total_seconds() / 60:.0f} min old"
         msg = (
             f"Batch {batch_id}: wort temperature from device {device_id} is {age_txt} "
             f"(limit {_stale_limit(device_id).total_seconds() / 60:.0f} min); heater and cooler forced OFF"
         )
         logger.warning(msg)
-        for kind, entity in (("heater", heater_entity), ("cooler", cooler_entity)):
-            if entity:
-                await _ensure_batch_off(router, db, batch_id, kind, entity, wort_temp, ambient_temp, target_temp, device_id)
         await _raise_alert(db, batch, AlertType.SENSOR_STALE, msg)
         return
     await _clear_batch_alert(db, batch_id, AlertType.SENSOR_STALE)

@@ -1008,7 +1008,7 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
     now = now or datetime.now(timezone.utc)
     ref = _naive_utc(now)
     batches = (await db.execute(
-        select(Batch.id, Batch.device_id).where(
+        select(Batch.id, Batch.device_id, Batch.readings_paused).where(
             Batch.status.in_(("fermenting", "conditioning")),
             Batch.deleted_at.is_(None),
             Batch.device_id.is_not(None),
@@ -1025,7 +1025,7 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
     )).scalars().all():
         orphan.cleared_at = now
     offline = 0
-    for batch_id, device_id in batches:
+    for batch_id, device_id, paused in batches:
         stamps = [_naive_utc(t) for t in (await db.execute(
             select(Reading.timestamp)
             .where(Reading.batch_id == batch_id)
@@ -1055,7 +1055,11 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
                 device_id=device_id,
                 alert_type=AlertType.SENSOR_OFFLINE,
                 severity=AlertSeverity.WARNING,
-                message=f"No reading from the hydrometer for {_format_age(age)}",
+                message=(
+                    f"Readings are paused: none saved for {_format_age(age)}, and the heater and cooler "
+                    "are not controlled. Put the hydrometer in the beer, then press Resume."
+                    if paused else f"No reading from the hydrometer for {_format_age(age)}"
+                ),
                 context=json.dumps({
                     "last_reading_at": stamps[0].isoformat() + "Z",
                     "limit_minutes": round(limit.total_seconds() / 60),

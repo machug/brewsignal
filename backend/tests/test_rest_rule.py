@@ -19,7 +19,8 @@ TRIGGER = 1.020  # 75% of the way from 1.050 to 1.010
 
 def set_sg(clock, sg, temp=18.0, age=timedelta(0), **extra):
     latest_readings["BLUE"] = {
-        "sg": sg, "temp": temp, "last_seen": (clock() - age).isoformat(), "device_type": "tilt", **extra,
+        "sg": sg, "temp": temp, "last_seen": (clock() - age).isoformat(),
+        "received_at": clock().isoformat(), "device_type": "tilt", **extra,
     }
 
 

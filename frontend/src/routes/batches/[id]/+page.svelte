@@ -290,10 +290,13 @@
 		}
 	}
 
+	let pauseCount = 0; // so that an older answer does not undo a newer Pause or Resume
+
 	async function handleTogglePause() {
 		if (!batch || pauseUpdating) return;
 
 		pauseUpdating = true;
+		pauseCount++;
 		statusError = null;
 		try {
 			batch = await updateBatch(batch.id, { readings_paused: !batch.readings_paused });
@@ -313,6 +316,7 @@
 	async function sendOverrides(devices: ('heater' | 'cooler')[], state: 'on' | 'off' | null) {
 		if (!batch || heaterLoading) return;
 		const id = batch.id;
+		const pauses = pauseCount;
 		heaterLoading = true;
 		statusError = null;
 		const errors: string[] = [];
@@ -333,7 +337,7 @@
 				errors.length ? fetchBatch(id) : null
 			]);
 			if (status.status === 'fulfilled') controlStatus = status.value;
-			if (fresh.status === 'fulfilled' && fresh.value) batch = fresh.value;
+			if (fresh.status === 'fulfilled' && fresh.value && pauses === pauseCount) batch = fresh.value;
 			if (status.status === 'rejected' || fresh.status === 'rejected') {
 				statusError = `${statusError ?? ''} The state below can be old. Reload the page.`.trim();
 			}

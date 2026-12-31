@@ -35,7 +35,6 @@ class AlertType:
     SENSOR_STALE = "sensor_stale"
     MAX_ON_EXCEEDED = "max_on_exceeded"
     EQUIPMENT_CONFLICT = "equipment_conflict"
-    SWITCH_STUCK = "switch_stuck"  # must be off, but does not confirm OFF
     # Informational: the automatic diacetyl rest rule changed the target (tilt_ui-ml8e)
     REST_STARTED = "rest_started"
     # Warning: the rule is on but has no OG/FG to work out its trigger
@@ -67,7 +66,6 @@ PUSH_TITLES = {
     AlertType.BATTERY_LOW: "Sensor battery low",
     AlertType.MAX_ON_EXCEEDED: "Heater/cooler on too long",
     AlertType.EQUIPMENT_CONFLICT: "Equipment conflict",
-    AlertType.SWITCH_STUCK: "Heater/cooler does not turn off",
     AlertType.REST_BLOCKED: "Diacetyl rest cannot start",
     AlertType.DRY_HOP_DUE: "Dry hop now",
     AlertType.CRASH_READY: "Ready to cold crash",
@@ -1044,13 +1042,10 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
             await _clear_alert(db, batch_id, AlertType.SENSOR_OFFLINE, now)
             continue
         else:
-            changed = _naive_utc(pause_changed or stamps[-1])
-            gaps = [a - b for a, b in zip(stamps, stamps[1:]) if not b < changed < a]  # no gap of a pause
-            # An earlier pause can be in there too: with few readings the lower median skips it.
-            median = statistics.median_low if pause_changed else statistics.median
-            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * median(gaps))
+            gaps = [a - b for a, b in zip(stamps, stamps[1:])]
+            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * statistics.median(gaps))
             # Nothing is stored during a pause: count from Resume.
-            age = ref - max(stamps[0], changed)
+            age = ref - max(stamps[0], _naive_utc(pause_changed or stamps[0]))
         # The temperature controller already raises a critical sensor_stale
         # alert for batches it controls; do not double up.
         stale = (await db.execute(

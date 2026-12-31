@@ -129,7 +129,9 @@
 	<!-- Right column -->
 	<div class="info-section">
 		<!-- Active Alerts Card -->
-		<BatchAlertsCard batchId={batch.id} />
+		{#key batch.readings_paused}
+			<BatchAlertsCard batchId={batch.id} />
+		{/key}
 
 		<!-- Temperature Control Card -->
 		{#if hasTempControl}

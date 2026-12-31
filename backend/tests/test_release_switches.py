@@ -1611,5 +1611,9 @@ async def test_a_paused_batch_does_not_give_the_fridge_to_idle_mode(client, test
     assert (await client.put(f"/api/batches/{b.id}", json={"readings_paused": True})).status_code == 200
     await test_db.refresh(b)
     assert woken and b.rest_below_since is None  # the hold of the rest rule starts again too
+    since = b.readings_pause_changed_at
+    assert (await client.put(f"/api/batches/{b.id}", json={"readings_paused": True})).status_code == 200
+    await test_db.refresh(b)
+    assert b.readings_pause_changed_at == since and len(woken) == 1  # no change, no new pause
     await one_loop(monkeypatch, test_db, router)
     assert ("switch.beer_cooling", "on") not in router.calls and router.states == {HEATER: "off", COOLER: "off"}

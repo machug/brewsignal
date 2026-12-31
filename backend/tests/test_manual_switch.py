@@ -115,3 +115,16 @@ async def test_nothing_turns_on_by_hand_while_readings_are_paused(test_db, clock
     clock.advance(minutes=6)
     set_reading(clock, 15.0)
     assert (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]
+
+
+@pytest.mark.asyncio
+async def test_manual_on_after_a_pause_without_a_hydrometer(test_db, clock):
+    """No reading will come, so only the 5 minutes count."""
+    b = await make_batch(test_db, device=None)
+    b.readings_pause_changed_at = clock()
+    await test_db.commit()
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    clock.advance(minutes=5)
+    assert not (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]
+    clock.advance(seconds=1)
+    assert (await tc.manual_switch(router, test_db, HEATER, "heater", "on"))[0]

@@ -1434,7 +1434,6 @@ export type AlertType =
 	| 'sensor_stale'
 	| 'max_on_exceeded'
 	| 'equipment_conflict'
-	| 'switch_stuck'
 	| 'rest_started'
 	| 'rest_blocked'
 	| 'sensor_offline'

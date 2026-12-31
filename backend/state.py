@@ -76,7 +76,7 @@ def update_reading(device_id: str, reading: dict) -> None:
         reading: The reading payload dict
     """
     # received_at: our own clock, also when the device sends its own time. A payload
-    # copied from the cache (device settings changed) keeps the old one.
+    # copied from the cache (paired or unpaired) brings the old one.
     latest_readings[device_id] = {"received_at": datetime.now(timezone.utc).isoformat(), **reading}
     # Persist after each update - this is fast enough for the low frequency
     # of readings (every few seconds for Tilt BLE, every 5 min for GravityMon)

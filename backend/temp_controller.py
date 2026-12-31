@@ -1296,6 +1296,57 @@ async def get_latest_chamber_reading(db) -> tuple[Optional[float], Optional[date
     return (row[0], _utc(row[1])) if row else (None, None)
 
 
+async def _idle_entities(db) -> tuple[Optional[str], Optional[str]]:
+    """(heater, cooler) for idle mode, each from the most recent batch that had one.
+
+    With no live batch left, the cooler comes from a deleted one: the fridge must
+    stay cold after the last batch is deleted. The heater does not.
+    """
+    async def latest(col, *where, order=()):
+        return (await db.execute(
+            select(col).where(col.isnot(None), col != "", *where)
+            .order_by(*order, Batch.updated_at.desc()).limit(1)
+        )).scalar_one_or_none()
+
+    return (
+        await latest(Batch.heater_entity_id, Batch.deleted_at.is_(None)),
+        await latest(Batch.cooler_entity_id, order=(Batch.deleted_at.isnot(None),)),
+    )
+
+
+async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> None:
+    """Turn off every switch the controller turned on that nothing controls now (F1).
+
+    A switch is ours while its control_entity_state record has on_since set. The
+    record stays open until the switch reads 'off', so a failed or ignored OFF is
+    sent again on the next pass, also after a restart. A switch that somebody
+    turns on by hand later has no open record and is left alone. Never raises:
+    a failure here must not stop temperature control.
+    """
+    try:
+        rows = (await db.execute(
+            select(ControlEntityState.entity_id).where(ControlEntityState.on_since.isnot(None))
+        )).scalars().all()
+        # plus records whose DB write failed
+        ours = {*rows, *(e for e, ent in _entity_state.items() if ent["on_since"])}
+        keep = {e.removeprefix("ha://") for e in keep}
+        for entity in ours:
+            if entity.removeprefix("ha://") in keep:
+                continue
+            state, _ = await _observe_entity(router, db, entity, "cooler")  # closes the record if 'off'
+            if state == "off":
+                continue
+            logger.warning(f"{entity}: no batch or idle mode controls it any more, turning it off")
+            if (
+                await _set_entity_state(router, db, entity, "switch", "off", force=True)
+                and await _read_state(router, entity) != "off"
+            ):
+                (await _entity(db, entity))["on_since"] = _now()
+                await _persist_entity(db, entity)
+    except Exception as e:
+        logger.error(f"Release of uncontrolled switches failed: {e}", exc_info=True)
+
+
 async def control_chamber_idle(
     router: DeviceControlRouter,
     db,
@@ -1314,29 +1365,7 @@ async def control_chamber_idle(
     """
     global _idle_heater_state, _idle_cooler_state
 
-    # Get heater/cooler entities independently from the most recent batch that had each
-    # (a single batch may not have both configured, so query separately)
-    heater_result = await db.execute(
-        select(Batch.heater_entity_id)
-        .where(
-            Batch.deleted_at.is_(None),
-            Batch.heater_entity_id.isnot(None),
-        )
-        .order_by(Batch.updated_at.desc())
-        .limit(1)
-    )
-    heater_entity = heater_result.scalar_one_or_none()
-
-    cooler_result = await db.execute(
-        select(Batch.cooler_entity_id)
-        .where(
-            Batch.deleted_at.is_(None),
-            Batch.cooler_entity_id.isnot(None),
-        )
-        .order_by(Batch.updated_at.desc())
-        .limit(1)
-    )
-    cooler_entity = cooler_result.scalar_one_or_none()
+    heater_entity, cooler_entity = await _idle_entities(db)
 
     if not heater_entity and not cooler_entity:
         logger.debug("Chamber idle: no heater or cooler entity configured")
@@ -1475,18 +1504,10 @@ async def temperature_control_loop() -> None:
     while True:
         try:
             async with async_session_factory() as db:
-                # Check if temperature control is enabled
-                temp_control_enabled = await get_config_value(db, "temp_control_enabled")
-
-                if not temp_control_enabled:
-                    await _wait_or_wake(CONTROL_INTERVAL_SECONDS)
-                    continue
-
-                # Check if HA is enabled (for now - future: support other backends)
-                ha_enabled = await get_config_value(db, "ha_enabled")
-                if not ha_enabled:
-                    await _wait_or_wake(CONTROL_INTERVAL_SECONDS)
-                    continue
+                enabled = (
+                    await get_config_value(db, "temp_control_enabled")
+                    and await get_config_value(db, "ha_enabled")
+                )
 
                 # Get HA config - reinitialize router if config changed
                 ha_url = await get_config_value(db, "ha_url")
@@ -1522,6 +1543,11 @@ async def temperature_control_loop() -> None:
                     await _wait_or_wake(CONTROL_INTERVAL_SECONDS)
                     continue
 
+                if not enabled:
+                    await release_undriven(router, db, set())
+                    await _wait_or_wake(CONTROL_INTERVAL_SECONDS)
+                    continue
+
                 # Get global control parameters (used as defaults)
                 global_target = await get_config_value(db, "temp_target") or 20.0
                 global_hysteresis = await get_config_value(db, "temp_hysteresis") or 1.0
@@ -1537,14 +1563,28 @@ async def temperature_control_loop() -> None:
                         (
                             # Fermenting/conditioning: heater or cooler
                             (Batch.status.in_(["fermenting", "conditioning"]) &
-                             ((Batch.heater_entity_id.isnot(None)) | (Batch.cooler_entity_id.isnot(None))))
+                             ((Batch.heater_entity_id != "") | (Batch.cooler_entity_id != "")))
                             |
                             # Planning: cooler only (for pre-pitch chilling)
-                            (Batch.status == "planning") & (Batch.cooler_entity_id.isnot(None))
+                            (Batch.status == "planning") & (Batch.cooler_entity_id != "")
                         ),
                     )
                 )
-                batches = result.scalars().all()
+                # Copied: a rollback during the release below would expire ORM rows
+                batches = [
+                    SimpleNamespace(**{f: getattr(b, f) for f in _BATCH_FIELDS})
+                    for b in result.scalars()
+                ]
+                idle_enabled = not batches and await get_config_value(db, "chamber_idle_enabled")
+
+                # Before control, so an old heater is off before a cooler starts
+                if batches:
+                    keep = {e for b in batches for _, e in _driven_roles(b)}
+                elif idle_enabled and (await get_latest_chamber_reading(db))[0] is not None:
+                    keep = {e for e in await _idle_entities(db) if e}
+                else:
+                    keep = set()
+                await release_undriven(router, db, keep)
 
                 # Control each batch sequentially (shared DB session, shared per-entity state)
                 if batches:
@@ -1554,7 +1594,6 @@ async def temperature_control_loop() -> None:
 
                 # Chamber idle mode: control when no batches are active
                 if not batches:
-                    idle_enabled = await get_config_value(db, "chamber_idle_enabled")
                     if idle_enabled:
                         idle_target = await get_config_value(db, "chamber_idle_target") or 15.0
                         idle_hysteresis = await get_config_value(db, "chamber_idle_hysteresis") or 2.0

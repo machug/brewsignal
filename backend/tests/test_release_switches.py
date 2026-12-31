@@ -91,6 +91,7 @@ def clock(monkeypatch):
 def clean_state():
     def wipe():
         tc._entity_state.clear()
+        tc._no_on_until.clear()
         tc._batch_heater_states.clear()
         tc._batch_cooler_states.clear()
         tc._batch_overrides.clear()
@@ -665,23 +666,43 @@ async def test_failed_load_does_not_lose_the_open_record(test_db, clock, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_no_on_while_the_switch_record_cannot_be_loaded(test_db, clock, monkeypatch):
-    await enable_control(test_db)
-    await make_batch(test_db)
+async def test_idle_heater_stops_at_target_when_the_fridge_plug_is_offline(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
     router = FakeRouter({HEATER: "off", COOLER: "off"})
-    set_reading(clock, 15.0)
-    real = test_db.get
-
-    async def broken(model, *a, **kw):
-        if model is ControlEntityState:
-            raise RuntimeError("database is locked")
-        return await real(model, *a, **kw)
-    monkeypatch.setattr(test_db, "get", broken)
-    await one_loop(monkeypatch, test_db, router)
-    assert router.states[HEATER] == "off"
-    monkeypatch.setattr(test_db, "get", real)
+    await chamber(test_db, clock, 2.0)
     await one_loop(monkeypatch, test_db, router)
     assert router.states[HEATER] == "on"
+    router.raise_get.add(COOLER)
+    for temp, expected in ((3.9, "on"), (4.0, "off")):
+        clock.advance(minutes=6)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[HEATER] == expected
+
+
+@pytest.mark.asyncio
+async def test_hold_works_when_the_whole_database_read_fails(test_db, clock, monkeypatch):
+    """The record query and the record load both fail during the release only."""
+    await enable_control(test_db, **IDLE)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.deleted_at = clock()
+    await test_db.commit()
+    await chamber(test_db, clock, 10.0)
+    tc._entity_state.clear()  # restart
+    real, release = test_db.execute, tc.release_undriven
+
+    async def broken(*a, **kw):
+        raise RuntimeError("database is locked")
+
+    async def release_with_broken_db(*a):
+        with monkeypatch.context() as m:
+            m.setattr(test_db, "execute", broken)
+            m.setattr(test_db, "get", broken)
+            await release(*a)
+    monkeypatch.setattr(tc, "release_undriven", release_with_broken_db)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "on" and router.states[COOLER] == "off"
 
 
 @pytest.mark.asyncio
@@ -704,9 +725,10 @@ async def test_idle_fridge_stops_at_target_when_the_heater_plug_is_offline(test_
 async def test_planned_batch_without_reading_and_idle_off_still_turns_the_fridge_off(test_db, clock, monkeypatch):
     await enable_control(test_db)
     await make_batch(test_db, status="planning")
+    await chamber(test_db, clock, 10.0)
     router = FakeRouter({HEATER: "off", COOLER: "on"})
     await one_loop(monkeypatch, test_db, router)
-    assert router.states[COOLER] == "off"
+    assert router.states[COOLER] == "off" and len(await stale_alerts(test_db)) == 1
 
 
 @pytest.mark.asyncio
@@ -777,3 +799,45 @@ async def test_failed_record_query_holds_the_fridge_for_one_pass_only(test_db, c
     clock.advance(minutes=1)
     await one_loop(monkeypatch, test_db, router)
     assert router.states[COOLER] == "on"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh, waiting", [
+    ((), True), (("a",), False), (("b",), False), (("a", "b"), False),
+])
+async def test_all_planned_batches_must_wait_for_a_reading(clock, fresh, waiting):
+    for device in fresh:
+        set_reading(clock, 20.0, device=device)
+    batches = [tc.SimpleNamespace(status="planning", device_id=d) for d in ("a", "b")]
+    assert tc.all_waiting_for_a_reading(batches) is waiting
+
+
+@pytest.mark.asyncio
+async def test_reading_near_its_age_limit_cannot_run_out_in_the_middle_of_a_pass(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="planning", target=18.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 25.0)
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    clock.advance(minutes=tc.SENSOR_STALE_MINUTES, seconds=-1)
+    await chamber(test_db, clock, 10.0)
+    release = tc.release_undriven
+
+    async def slow(*a):
+        await release(*a)
+        clock.advance(seconds=2)
+    monkeypatch.setattr(tc, "release_undriven", slow)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on" and router.offs(COOLER) == []
+
+
+@pytest.mark.asyncio
+async def test_idle_status_with_a_heater_only_planned_batch_and_with_ha_off(client, test_db, clock):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="planning", cooler=None)
+    set_reading(clock, 20.0)
+    await chamber(test_db, clock, 10.0)
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is True
+    await enable_control(test_db, ha_enabled=False)
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is False

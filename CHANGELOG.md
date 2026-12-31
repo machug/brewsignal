@@ -9,10 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Heaters and coolers no longer stay on when nothing controls them** - When you complete or delete a batch, change its switch, or turn off temperature control or Home Assistant, BrewSignal now turns off the switches that it turned on, and tries again every minute until they read off. This includes a heater turned on in the app that no batch uses. If an old heater does not go off, the fridge does not start against it. Chamber idle mode takes over a running fridge without a stop. This also works when you delete the last batch, but not when you delete it permanently. A switch that you turn on in Home Assistant afterwards is left alone.
-- **A planned batch no longer turns off the idle fridge** - With chamber idle mode on, a planned batch whose Tilt had no fresh reading took the fridge from idle mode and turned it off. Idle mode now keeps the fridge until that reading comes in. The idle status shows the same.
+- **A planned batch no longer turns off the idle fridge** - With chamber idle mode on, a planned batch whose Tilt had no fresh reading took the fridge from idle mode and turned it off. Idle mode now keeps the fridge until that reading comes in, if every batch in control waits like this and the chamber sensor has a fresh reading. The idle status shows the same, and no longer shows active while Home Assistant is off.
 - **A released fridge waits 5 minutes also when the answer is lost** - When BrewSignal released the fridge and could not read the answer, chamber idle mode could start it again after 1 minute. A restart of BrewSignal in those 5 minutes still ends the wait.
 - **The idle fridge stops at its target also when the heater plug is offline** - Chamber idle mode did nothing while one of the two switches could not be read, so a running fridge kept cooling below the target.
-- **A failed read of a switch record no longer resets it** - The record holds the on time and the lockout. BrewSignal now loads it again and does not turn that switch on until the load works.
 
 ## [3.0.1] - 2026-12-07
 

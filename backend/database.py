@@ -1389,6 +1389,11 @@ def _migrate_add_control_progress_columns(conn) -> None:
         if name not in columns:
             conn.execute(text(f"ALTER TABLE control_entity_state ADD COLUMN {name} {ddl}"))
             print(f"Migration: Added {name} column to control_entity_state")
+    # 'x' and 'ha://x' are one switch, and records are kept without ha:// (tilt_ui-l9an.6)
+    conn.execute(text(
+        "UPDATE OR IGNORE control_entity_state SET entity_id = substr(entity_id, 6) WHERE entity_id LIKE 'ha://%'"
+    ))
+    conn.execute(text("DELETE FROM control_entity_state WHERE entity_id LIKE 'ha://%'"))
 
 
 async def _migrate_add_cooler_entity():

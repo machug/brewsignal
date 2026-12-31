@@ -15,7 +15,7 @@ from ..temp_controller import (
     get_control_status,
     get_batch_control_status,
     get_controlled_batches,
-    only_waiting_for_a_reading,
+    idle_can_take_over,
     controller_running,
     get_rest_rule_status,
     set_manual_override,
@@ -266,7 +266,8 @@ async def get_chamber_idle_status_endpoint(db: AsyncSession = Depends(get_db)):
     idle_hysteresis = await get_config_value(db, "chamber_idle_hysteresis") or 2.0
 
     # Check if any batches are being controlled (idle only active if none)
-    has_active_batches = not only_waiting_for_a_reading(await get_controlled_batches(db))
+    batches = await get_controlled_batches(db)
+    has_active_batches = bool(batches) and not await idle_can_take_over(db, batches)
 
     idle_status = get_chamber_idle_status()
     chamber_temp = await get_latest_chamber_temp(db)

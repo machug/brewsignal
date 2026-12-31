@@ -1014,7 +1014,8 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
         select(Batch.id, Batch.device_id, Batch.readings_paused, Batch.readings_pause_changed_at).where(
             Batch.status.in_(("fermenting", "conditioning")),
             Batch.deleted_at.is_(None),
-            Batch.device_id.is_not(None) | Batch.readings_paused.is_(True),
+            Batch.device_id.is_not(None)
+            | (Batch.readings_paused.is_(True) & Batch.readings_pause_changed_at.is_not(None)),
         )
     )).all()
     # A batch that finished or lost its device must not keep the alert forever.
@@ -1045,7 +1046,7 @@ async def check_offline_sensors(db: AsyncSession, now: Optional[datetime] = None
         else:
             changed = _naive_utc(pause_changed or stamps[-1])
             gaps = [a - b for a, b in zip(stamps, stamps[1:]) if not b < changed < a]  # no gap of a pause
-            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * statistics.median(gaps))
+            limit = max(OFFLINE_MIN, OFFLINE_INTERVALS * statistics.median_low(gaps))
             # Nothing is stored during a pause: count from Resume.
             age = ref - max(stamps[0], changed)
         # The temperature controller already raises a critical sensor_stale

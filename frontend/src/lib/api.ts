@@ -912,6 +912,9 @@ export async function setBatchHeaterOverride(
 			device_type: deviceType
 		})
 	});
+	if (!response.ok) {
+		throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
+	}
 	return response.json();
 }
 

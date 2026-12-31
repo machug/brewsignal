@@ -325,13 +325,18 @@
 				errors.push(`${device}: ${e instanceof Error ? e.message : 'no answer'}`);
 			}
 		}
-		if (errors.length) statusError = `Manual setting not changed. ${errors.join(' ')}`;
+		if (errors.length) statusError = `Manual setting gave an error. Check the state below. ${errors.join('. ')}`;
 		try {
 			// After an error also read the batch again: it can be paused in another window
-			if (errors.length) batch = await fetchBatch(id);
-			controlStatus = await fetchBatchControlStatus(id);
-		} catch (e) {
-			console.error('Failed to reload control status:', e);
+			const [status, fresh] = await Promise.allSettled([
+				fetchBatchControlStatus(id),
+				errors.length ? fetchBatch(id) : batch
+			]);
+			if (status.status === 'fulfilled') controlStatus = status.value;
+			if (fresh.status === 'fulfilled') batch = fresh.value;
+			if (status.status === 'rejected' || fresh.status === 'rejected') {
+				statusError = `${statusError ?? ''} The state below can be old. Reload the page.`.trim();
+			}
 		} finally {
 			heaterLoading = false;
 		}

@@ -170,11 +170,15 @@ async def test_resume_waits_for_a_new_reading(test_db, clock):
     set_reading(clock, 26.0)  # on the bench, already too old at Resume
     clock.advance(minutes=60)
     await press_pause(test_db, clock, b, False)
-    for minutes in (0, 5):  # the hydrometer is still warm
+    tc.set_manual_override("on", batch_id=b.id, device_type="cooler")
+    for minutes in (0, 1, 4):  # the hydrometer is still warm, or its clock is ahead
         clock.advance(minutes=minutes)
         await cycle(router, test_db, b)
+        set_reading(clock, 26.0, age=timedelta(minutes=-1))
+        await cycle(router, test_db, b)
         assert router.ons() == [] and await active_alerts(test_db, b.id) == []
-        set_reading(clock, 26.0)
+    tc.set_manual_override(None, batch_id=b.id, device_type="cooler")
+    set_reading(clock, 26.0)
 
     clock.advance(minutes=15, seconds=1)  # nothing new since then: now it is a stale sensor
     await cycle(router, test_db, b)
@@ -231,14 +235,50 @@ async def test_a_heater_that_ignores_off_gives_an_alert(test_db, clock, paused):
     router.fail.clear()
     clock.advance(minutes=1)
     await cycle(router, test_db, b)
-    assert router.states[HEATER] == "off" and await active_alerts(test_db, b.id) == stale
+    assert router.states[HEATER] == "off"
+    await tc.release_undriven(router, test_db, {HEATER, COOLER})
+    assert await active_alerts(test_db, b.id) == stale
+
+
+@pytest.mark.asyncio
+async def test_stuck_alert_stays_until_the_switch_is_off(test_db, clock):
+    """Over a restart, a Resume and the end of the batch."""
+    b = await make_batch(test_db)
+    set_reading(clock, 15.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await cycle(router, test_db, b)
+    await press_pause(test_db, clock, b, True)
+    router.fail.add((HEATER, "off"))
+
+    async def one_pass(keep=frozenset({HEATER, COOLER})):
+        clock.advance(minutes=1)
+        await tc.release_undriven(router, test_db, keep)
+        if keep:
+            await cycle(router, test_db, b)
+        return await active_alerts(test_db, b.id)
+
+    await one_pass()
+    assert await one_pass() == ["switch_stuck"]
+    tc._entity_state.clear()  # restart
+    assert await one_pass() == ["switch_stuck"]
+    await press_pause(test_db, clock, b, False)
+    clock.advance(minutes=6)
+    set_reading(clock, 26.0)  # needs cooling, the heater is still on
+    assert await one_pass() == ["switch_stuck"]
+    b.status = "completed"
+    await test_db.commit()
+    assert await one_pass(keep=set()) == ["switch_stuck"]
+    router.fail.clear()
+    await one_pass(keep=set())
+    assert router.states[HEATER] == "off"
+    assert await one_pass(keep=set()) == []
 
 
 @pytest.mark.asyncio
 async def test_a_broken_cache_entry_does_not_stop_the_pause(test_db, clock):
     b = await make_batch(test_db)
     await press_pause(test_db, clock, b, True)
-    latest_readings["BLUE"] = None
+    latest_readings["BLUE"] = [1]
     router = FakeRouter({HEATER: "on", COOLER: "off"})
     await cycle(router, test_db, b)
     assert router.states[HEATER] == "off"

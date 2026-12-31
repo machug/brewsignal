@@ -16,7 +16,7 @@ from typing import Optional
 from sqlalchemy import select, update
 
 from .database import async_session_factory
-from .models import Batch, ControlEntityState, ControlEvent, AmbientReading, Reading, Recipe, serialize_datetime_to_utc
+from .models import Batch, ControlEntityState, ControlEvent, AmbientReading, FermentationAlert, Reading, Recipe, serialize_datetime_to_utc
 from .routers.config import get_config_value
 from .services.alert_service import AlertSeverity, AlertType, _clear_alert, _upsert_alert
 from .services.device_control import (
@@ -658,8 +658,10 @@ def _pause_hides_reading(batch) -> bool:
     if batch.readings_paused:
         return True
     resumed = _utc(batch.readings_pause_changed_at)
-    if resumed is None:
+    if resumed is None or not batch.device_id:
         return False
+    if _now() <= resumed + RESUME_SETTLE:
+        return True  # also when the reading has a time in the future
     seen = get_device_reading_time(batch.device_id)
     return seen is None or seen <= resumed + RESUME_SETTLE
 
@@ -897,7 +899,6 @@ async def get_rest_rule_status(db, batch, controller_on: bool = True) -> Optiona
     driven = bool(batch.device_id and (batch.heater_entity_id or batch.cooler_entity_id))
     if driven and batch.rest_fired_at is None:
         # A batch in an equipment conflict is not driven, and the rule is not run for it.
-        from .models import FermentationAlert
         driven = (await db.execute(
             select(FermentationAlert.id).where(
                 FermentationAlert.batch_id == batch.id,
@@ -1183,7 +1184,7 @@ async def control_batch_temperature(
     # (includes the reading cache reloaded from disk at startup).
     hidden = _pause_hides_reading(batch)
     wort_temp = get_device_temp(device_id) if device_id and not hidden else None
-    age = get_device_reading_age(device_id) if device_id else None
+    age = get_device_reading_age(device_id) if device_id and not hidden else None
     if wort_temp is None or age is None or age > _stale_limit(device_id):
         stuck = []
         for kind, entity in (("heater", heater_entity), ("cooler", cooler_entity)):
@@ -1197,8 +1198,6 @@ async def control_batch_temperature(
                 db, batch, AlertType.SWITCH_STUCK,
                 f"Batch {batch_id}: {' and '.join(stuck)} must be off now, but does not confirm it. Check the switch.",
             )
-        else:
-            await _clear_batch_alert(db, batch_id, AlertType.SWITCH_STUCK)
         if hidden and (
             batch.readings_paused
             or _now() - _utc(batch.readings_pause_changed_at) <= RESUME_SETTLE + _stale_limit(device_id)
@@ -1215,7 +1214,6 @@ async def control_batch_temperature(
         await _raise_alert(db, batch, AlertType.SENSOR_STALE, msg)
         return
     await _clear_batch_alert(db, batch_id, AlertType.SENSOR_STALE)
-    await _clear_batch_alert(db, batch_id, AlertType.SWITCH_STUCK)
 
     # Read real device state, track continuous on-time, enforce max-on.
     # NOTE: the sync updates our cache but never resets last_switch, so external
@@ -1535,6 +1533,19 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
             if state != "off" and "on" in (before, state):
                 logger.error(f"{entity}: still on after OFF, will try again")
                 hold = True
+
+        # A stuck-switch alert ends when no switch of its batch has an open record or a
+        # failed OFF. Checked here because the batch can be completed by now.
+        for batch_id, *switches in (await db.execute(
+            select(Batch.id, Batch.heater_entity_id, Batch.cooler_entity_id)
+            .join(FermentationAlert, FermentationAlert.batch_id == Batch.id)
+            .where(
+                FermentationAlert.alert_type == AlertType.SWITCH_STUCK,
+                FermentationAlert.cleared_at.is_(None),
+            )
+        )).all():
+            if not any(e in ours or _entity_state.get(e, {}).get("failed_off") for e in switches):
+                await _clear_batch_alert(db, batch_id, AlertType.SWITCH_STUCK)
     except Exception as e:
         logger.error(f"Release of uncontrolled switches failed: {e}", exc_info=True)
         hold = True
@@ -1806,7 +1817,6 @@ async def temperature_control_loop() -> None:
                         _batch_heater_states.pop(b.id, None)
                         _batch_cooler_states.pop(b.id, None)
                         await _clear_batch_alert(db, b.id, AlertType.SENSOR_STALE)
-                        await _clear_batch_alert(db, b.id, AlertType.SWITCH_STUCK)
                         await _clear_batch_alert(db, b.id, AlertType.EQUIPMENT_CONFLICT)
                     batches = []
 
@@ -2034,12 +2044,19 @@ async def manual_switch(
         & ((Batch.heater_entity_id == entity_id) | (Batch.cooler_entity_id == entity_id))
         | (Batch.id == batch_id)
     )
+
+    async def paused() -> Optional[str]:
+        for b in (await db.execute(q.execution_options(populate_existing=True))).scalars():
+            if _pause_hides_reading(b):
+                return f"refused: the readings of batch {b.id} are paused, or no new one came in after the pause"
+        return None
+
+    if refused := await paused():
+        return False, refused
     opposites = set()
     for b in (await db.execute(q)).scalars():
         if b.status not in ("fermenting", "conditioning", "planning", "brewing") and b.id != batch_id:
             continue
-        if _pause_hides_reading(b):
-            return False, f"refused: the readings of batch {b.id} are paused, or no new one came in after the pause"
         other = b.cooler_entity_id if kind == "heater" else b.heater_entity_id
         if other and other != entity_id:
             opposites.add(other)
@@ -2048,6 +2065,8 @@ async def manual_switch(
         if (await _observe_entity(router, db, other, other_kind))[0] != "off":
             if not await _set_entity_state(router, db, other, other_kind, "off", force=True):
                 return False, f"refused: opposite device {other} is not confirmed off"
+    if refused := await paused():  # again: somebody can press Pause during the OFF above
+        return False, refused
     ok = await _set_entity_state(router, db, entity_id, kind, "on", force=False)
     return ok, "turned on" if ok else "refused: minimum cycle time, max-on lockout or a recent failed command"
 

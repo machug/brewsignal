@@ -49,7 +49,7 @@ def load_readings_cache() -> None:
             cached = json.load(f)
 
         if isinstance(cached, dict):
-            latest_readings.update(cached)
+            latest_readings.update({k: v for k, v in cached.items() if isinstance(v, dict)})
             logger.info(f"Loaded {len(cached)} cached readings from {cache_path}")
     except (json.JSONDecodeError, IOError) as e:
         logger.warning(f"Failed to load readings cache: {e}")

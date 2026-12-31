@@ -92,6 +92,22 @@ async def test_nothing_turns_on_by_hand_while_readings_are_paused(test_db, clock
     assert not r["success"] and "Resume" in r["message"]
     assert (await client.post("/api/control/override", json={**body, "state": "off"})).json()["success"]
 
+    # Pause during the OFF of the other device
+    b.readings_paused = False
+    await test_db.commit()
+    router.states[COOLER] = "on"
+    real = router.set_state
+
+    async def pause_meanwhile(entity, state):
+        b.readings_paused = True
+        await test_db.commit()
+        return await real(entity, state)
+
+    router.set_state = pause_meanwhile
+    ok, msg = await tc.manual_switch(router, test_db, HEATER, "heater", "on")
+    assert not ok and "paused" in msg and router.states == {HEATER: "off", COOLER: "off"}
+    router.set_state = real
+
     b.readings_paused, b.readings_pause_changed_at = False, clock()
     await test_db.commit()
     set_reading(clock, 26.0)  # from before Resume

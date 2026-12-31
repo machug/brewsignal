@@ -300,8 +300,7 @@ async def test_rule_inactive(test_db, clock, kw):
 async def test_stale_snapshot_does_not_fire_after_api_edit(test_db, clock, edit):
     """The API changes the batch after the controller read it: the old rule must not fire."""
     bid = (await make_batch(test_db)).id
-    await run_hours(test_db, clock, bid, 2.75, 1.019)
-    clock.advance(minutes=30)
+    await run_hours(test_db, clock, bid, 3, 1.019)  # the next reading fires the rule
     set_sg(clock, 1.019)
     test_db.expire_all()
     fresh = await test_db.get(Batch, bid)

@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A released fridge waits 5 minutes also when the answer is lost** - When BrewSignal released the fridge and could not read the answer, chamber idle mode could start it again after 1 minute. A restart of BrewSignal in those 5 minutes still ends the wait.
 - **The idle fridge stops at its target also when the heater plug is offline** - Chamber idle mode did nothing while one of the two switches could not be read, so a running fridge kept cooling below the target.
 - **An offline or overridden plug no longer keeps the other one running** (F7) - While a batch cooled and its heater plug went offline, or the heater had a manual setting, the fridge did not stop at the target and could freeze the beer. It now stops at the target, and so does a heater when the fridge plug is offline or has a manual setting.
-- **The idle fridge starts also when the heater plug is offline** (F7) - Chamber idle mode sends the heater an OFF and starts the fridge. A heater still does not start while the fridge plug is offline.
+- **The idle fridge starts also when the heater plug is offline** (F7) - Chamber idle mode starts the fridge, and sends the heater an OFF if it was on. A heater still does not start while the fridge plug is offline.
 
 ## [3.0.1] - 2026-12-07
 

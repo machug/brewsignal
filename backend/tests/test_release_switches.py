@@ -857,22 +857,25 @@ async def cooling_batch(db, clock, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trouble", ["offline", "override off", "override on"])
+@pytest.mark.parametrize("trouble", ["offline", "override off", "override on", "tripped"])
 async def test_fridge_stops_at_the_target_whatever_the_heater_plug_does(test_db, clock, monkeypatch, trouble):
     b, router = await cooling_batch(test_db, clock, monkeypatch)
     if trouble == "offline":
         router.raise_get.add(HEATER)
-    else:
-        tc._batch_overrides[b.id] = {"heater": {"state": trouble.split()[1], "until": None}}
-        router.fail.add((HEATER, "on"))
-    if trouble != "override on":  # that one turns the fridge off at once
-        set_reading(clock, 19.5)
+    elif trouble == "override off":
+        tc._batch_overrides[b.id] = {"heater": {"state": "off", "until": None}}
+    else:  # both run, and the heater does not go off
+        router.states[HEATER] = "on"
+        router.fail.add((HEATER, "off"))
+        tc._batch_overrides[b.id] = {"heater": {"state": "on", "until": None}}
+        if trouble == "tripped":
+            await one_loop(monkeypatch, test_db, router)
+            clock.advance(hours=4, minutes=1)
+    for temp, expected in ((19.5, "on"), (19.0, "off")):
+        set_reading(clock, temp)
         await one_loop(monkeypatch, test_db, router)
-        assert router.states[COOLER] == "on"
+        assert router.states[COOLER] == expected
         clock.advance(minutes=6)
-    set_reading(clock, 19.0)
-    await one_loop(monkeypatch, test_db, router)
-    assert router.states[COOLER] == "off"
 
 
 @pytest.mark.asyncio
@@ -910,6 +913,43 @@ async def test_manual_setting_of_the_fridge_wins_while_the_heater_plug_is_offlin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["heater", "cooler"])
+@pytest.mark.parametrize("offline", [HEATER, COOLER])
+async def test_manual_off_works_at_once_while_a_plug_is_offline(test_db, clock, monkeypatch, kind, offline):
+    """One minute after the start, so inside the 5 min wait. Also for the plug that cannot be read."""
+    await enable_control(test_db)
+    entity, temp = (HEATER, 15.0) if kind == "heater" else (COOLER, 25.0)
+    b = await make_batch(test_db)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, temp)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[entity] == "on"
+    clock.advance(minutes=1)
+    router.raise_get.add(offline)
+    tc._batch_overrides[b.id] = {kind: {"state": "off", "until": None}}
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[entity] == "off"
+
+
+@pytest.mark.asyncio
+async def test_manual_heater_start_during_the_reads_holds_back_the_fridge(test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    b = await make_batch(test_db)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 25.0)
+    real = router.get_state
+
+    async def get_state(entity):
+        if entity == COOLER and router.states[HEATER] == "off":
+            router.states[HEATER] = "on"
+            tc.sync_cached_state("on", batch_id=b.id, device_type="heater")
+        return await real(entity)
+    monkeypatch.setattr(router, "get_state", get_state)
+    await one_loop(monkeypatch, test_db, router)
+    assert not (router.states[HEATER] == "on" and router.states[COOLER] == "on")
+
+
+@pytest.mark.asyncio
 async def test_nothing_starts_for_a_batch_while_a_plug_is_offline(test_db, clock, monkeypatch):
     await enable_control(test_db)
     await make_batch(test_db)
@@ -922,20 +962,48 @@ async def test_nothing_starts_for_a_batch_while_a_plug_is_offline(test_db, clock
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("off_fails", [False, True])
-async def test_idle_fridge_starts_and_cycles_with_an_offline_heater_plug(test_db, clock, monkeypatch, off_fails):
+async def test_idle_fridge_starts_and_cycles_with_an_offline_heater_plug(test_db, clock, monkeypatch):
     await enable_control(test_db, **IDLE)
     await make_batch(test_db, status="completed")
     router = FakeRouter({HEATER: "off", COOLER: "off"})
     router.raise_get.add(HEATER)
-    if off_fails:
-        router.raise_on.add((HEATER, "off"))
     for temp, expected in ((4.5, "off"), (5.0, "on"), (4.5, "on"), (4.0, "off"), (5.0, "on")):
         clock.advance(minutes=6)
         await chamber(test_db, clock, temp)
         await one_loop(monkeypatch, test_db, router)
         assert router.states[COOLER] == expected
-    assert router.calls == [(HEATER, "off"), (COOLER, "on"), (COOLER, "off"), (HEATER, "off"), (COOLER, "on")]
+    assert router.calls == [(COOLER, "on"), (COOLER, "off"), (COOLER, "on")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trouble", ["fail", "raise_on"])
+async def test_running_idle_heater_that_goes_offline_gets_off_until_it_works(
+    client, test_db, clock, monkeypatch, trouble
+):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await chamber(test_db, clock, 2.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "on"
+    router.raise_get.add(HEATER)
+    getattr(router, trouble).add((HEATER, "off"))
+    for temp, offs in ((3.0, 0), (6.0, 1), (6.0, 2)):
+        clock.advance(minutes=1)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert len(router.offs(HEATER)) == offs
+    assert router.states[COOLER] == "on"
+    status = (await client.get("/api/control/chamber-idle/status")).json()
+    assert (status["heater_state"], status["cooler_state"]) == (None, "on")
+
+    getattr(router, trouble).clear()
+    for _ in range(2):  # it works now, and is not sent again
+        clock.advance(minutes=1)
+        await chamber(test_db, clock, 6.0)
+        await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "off" and len(router.offs(HEATER)) == 3
+    assert await on_since(test_db, HEATER) is None
 
 
 @pytest.mark.asyncio

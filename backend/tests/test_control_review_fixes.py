@@ -64,9 +64,11 @@ async def test_planning_heater_does_not_count_as_driven(test_db, clock):
 async def test_idle_unavailable_opposite_blocks_turn_on(test_db, clock):
     from backend.models import ChamberReading
     await make_batch(test_db, status="completed")
-    test_db.add(ChamberReading(timestamp=clock(), temperature=25.0))
+    test_db.add(ChamberReading(timestamp=clock(), temperature=5.0))
     await test_db.commit()
-    router = FakeRouter({COOLER: "off"})  # heater unavailable, may still be physically on
+    # Cooler unavailable, may still be physically on. The other way round the fridge
+    # does start: see test_idle_fridge_starts_and_cycles_with_an_offline_heater_plug.
+    router = FakeRouter({HEATER: "off"})
     await tc.control_chamber_idle(router, test_db, 15.0, 2.0, None)
     assert router.calls == []
 

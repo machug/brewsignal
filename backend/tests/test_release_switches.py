@@ -841,3 +841,109 @@ async def test_idle_status_with_a_heater_only_planned_batch_and_with_ha_off(clie
     assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is True
     await enable_control(test_db, ha_enabled=False)
     assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is False
+
+
+# --------------------------------------------- offline or overridden plug (F7)
+
+async def cooling_batch(db, clock, monkeypatch):
+    await enable_control(db)
+    b = await make_batch(db, target=19.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 21.0)
+    await one_loop(monkeypatch, db, router)
+    assert router.states[COOLER] == "on"
+    clock.advance(minutes=6)
+    return b, router
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trouble", ["offline", "override off", "override on"])
+async def test_fridge_stops_at_the_target_whatever_the_heater_plug_does(test_db, clock, monkeypatch, trouble):
+    b, router = await cooling_batch(test_db, clock, monkeypatch)
+    if trouble == "offline":
+        router.raise_get.add(HEATER)
+    else:
+        tc._batch_overrides[b.id] = {"heater": {"state": trouble.split()[1], "until": None}}
+        router.fail.add((HEATER, "on"))
+    if trouble != "override on":  # that one turns the fridge off at once
+        set_reading(clock, 19.5)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == "on"
+        clock.advance(minutes=6)
+    set_reading(clock, 19.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trouble", ["offline", "override off"])
+async def test_heater_stops_at_the_target_whatever_the_fridge_plug_does(test_db, clock, monkeypatch, trouble):
+    await enable_control(test_db)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    if trouble == "offline":
+        router.raise_get.add(COOLER)
+    else:
+        tc._batch_overrides[b.id] = {"cooler": {"state": "off", "until": None}}
+    for temp, expected in ((19.9, "on"), (20.0, "off")):
+        clock.advance(minutes=6)
+        set_reading(clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[HEATER] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state, temp, expected", [("on", 18.0, "on"), ("off", 21.0, "off")])
+async def test_manual_setting_of_the_fridge_wins_while_the_heater_plug_is_offline(
+    test_db, clock, monkeypatch, state, temp, expected
+):
+    b, router = await cooling_batch(test_db, clock, monkeypatch)
+    tc._batch_overrides[b.id] = {"cooler": {"state": state, "until": clock() + timedelta(hours=1)}}
+    router.raise_get.add(HEATER)
+    set_reading(clock, temp)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == expected
+
+    clock.advance(hours=2)  # the setting has run out: automatic again
+    set_reading(clock, 18.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+
+
+@pytest.mark.asyncio
+async def test_nothing_starts_for_a_batch_while_a_plug_is_offline(test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    await make_batch(test_db)
+    for offline, temp in ((HEATER, 25.0), (COOLER, 15.0)):
+        router = FakeRouter({HEATER: "off", COOLER: "off"})
+        router.raise_get.add(offline)
+        set_reading(clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert "on" not in router.states.values()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off_fails", [False, True])
+async def test_idle_fridge_starts_and_cycles_with_an_offline_heater_plug(test_db, clock, monkeypatch, off_fails):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    router.raise_get.add(HEATER)
+    if off_fails:
+        router.raise_on.add((HEATER, "off"))
+    for temp, expected in ((4.5, "off"), (5.0, "on"), (4.5, "on"), (4.0, "off"), (5.0, "on")):
+        clock.advance(minutes=6)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == expected
+    assert router.calls == [(HEATER, "off"), (COOLER, "on"), (COOLER, "off"), (HEATER, "off"), (COOLER, "on")]
+
+
+@pytest.mark.asyncio
+async def test_idle_heater_does_not_start_with_an_offline_fridge_plug(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    router.raise_get.add(COOLER)
+    await chamber(test_db, clock, 1.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "off"

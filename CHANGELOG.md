@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Heaters and coolers no longer stay on when nothing controls them** - When you complete or delete a batch, change its switch, or turn off temperature control or Home Assistant, BrewSignal now turns off the switches that it turned on, and tries again every minute until they read off. This includes a heater turned on in the app that no batch uses. Chamber idle mode takes over a running fridge without a stop, also when you delete the last batch. A switch that you turn on in Home Assistant afterwards is left alone.
+- **Heaters and coolers no longer stay on when nothing controls them** - When you complete or delete a batch, change its switch, or turn off temperature control or Home Assistant, BrewSignal now turns off the switches that it turned on, and tries again every minute until they read off. This includes a heater turned on in the app that no batch uses. If an old heater does not go off, the fridge does not start against it. Chamber idle mode takes over a running fridge without a stop. This also works when you delete the last batch, but not when you delete it permanently. A switch that you turn on in Home Assistant afterwards is left alone.
 
 ## [3.0.1] - 2026-12-07
 

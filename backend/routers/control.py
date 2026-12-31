@@ -271,7 +271,7 @@ async def get_chamber_idle_status_endpoint(db: AsyncSession = Depends(get_db)):
             Batch.device_id.isnot(None),
             Batch.temp_target.isnot(None),
             Batch.status.in_(["fermenting", "conditioning", "planning"]),
-            (Batch.heater_entity_id.isnot(None)) | (Batch.cooler_entity_id.isnot(None)),
+            (Batch.heater_entity_id != "") | (Batch.cooler_entity_id != ""),
         ).limit(1)
     )
     has_active_batches = result.scalar_one_or_none() is not None

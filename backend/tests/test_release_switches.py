@@ -259,6 +259,8 @@ async def test_switch_turned_on_by_hand_later_is_left_alone(test_db, clock, monk
     b.status = "completed"
     await test_db.commit()
     await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "off"
+    assert await on_since(test_db, HEATER) is None
 
     router.states[HEATER] = "on"
     router.calls.clear()
@@ -278,23 +280,113 @@ async def test_switch_of_a_running_batch_is_left_alone(test_db, clock, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_release_failure_does_not_stop_control(test_db, clock, monkeypatch):
-    """A rollback in the release step must not break control of a live batch."""
+async def test_db_failure_in_the_release_does_not_stop_control(test_db, clock, monkeypatch):
+    """The rollback expires ORM rows; the live batch is still controlled. The
+    open record is repaired later, so a hand toggle after that is left alone."""
     await enable_control(test_db)
-    await make_batch(test_db)
-    router = FakeRouter({HEATER: "off", COOLER: "off"})
-    set_reading(clock, 15.0)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.heater_entity_id = HEATER_2
+    await test_db.commit()
 
-    real = tc._entity_state
-
-    class Broken(dict):
-        def items(self):
-            raise RuntimeError("boom")
-
-    monkeypatch.setattr(tc, "_entity_state", Broken())
+    real = test_db.merge
+    async def broken(obj, **kw):
+        if getattr(obj, "entity_id", None) == HEATER:
+            raise RuntimeError("database is locked")
+        return await real(obj, **kw)
+    monkeypatch.setattr(test_db, "merge", broken)
     await one_loop(monkeypatch, test_db, router)
-    monkeypatch.setattr(tc, "_entity_state", real)
-    assert router.states[HEATER] == "on"
+    assert router.states == {HEATER: "off", HEATER_2: "on", COOLER: "off"}
+    assert await on_since(test_db, HEATER) is not None
+
+    monkeypatch.setattr(test_db, "merge", real)
+    await one_loop(monkeypatch, test_db, router)
+    assert await on_since(test_db, HEATER) is None
+
+
+@pytest.mark.asyncio
+async def test_ignored_off_keeps_the_on_time_and_holds_the_fridge(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.deleted_at = clock()
+    await test_db.commit()
+    await chamber(test_db, clock, 10.0)
+    started = await on_since(test_db, HEATER)
+
+    router.ignore.add((HEATER, "off"))
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+    assert await on_since(test_db, HEATER) == started
+
+    router.ignore.clear()
+    clock.advance(minutes=1)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states == {HEATER: "off", HEATER_2: "off", COOLER: "on"}
+
+
+@pytest.mark.asyncio
+async def test_unreadable_old_heater_does_not_hold_the_fridge(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.deleted_at = clock()
+    await test_db.commit()
+    await chamber(test_db, clock, 10.0)
+    router.raise_get.add(HEATER)
+    await one_loop(monkeypatch, test_db, router)
+    assert (HEATER, "off") in router.calls
+    assert router.states[COOLER] == "on"
+
+
+@pytest.mark.asyncio
+async def test_released_fridge_waits_five_minutes_before_it_starts_again(test_db, clock, monkeypatch):
+    """Also when the OFF works but its answer is lost."""
+    await enable_control(test_db)
+    b = await make_batch(test_db, target=2.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    b.status = "completed"
+    await test_db.commit()
+    clock.advance(minutes=10)
+    router.states[COOLER] = "off"  # went off, controller was not told
+    await one_loop(monkeypatch, test_db, router)
+
+    await enable_control(test_db, **IDLE)
+    for minutes, expected in ((1, "off"), (5, "on")):
+        clock.advance(minutes=minutes)
+        await chamber(test_db, clock, 10.0)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == expected
+
+
+@pytest.mark.asyncio
+async def test_status_does_not_show_on_after_control_is_turned_off(client, test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    await enable_control(test_db, ha_enabled=False)
+    await one_loop(monkeypatch, test_db, router)
+    r = await client.get(f"/api/control/batch/{b.id}/status")
+    assert r.status_code == 200 and r.json()["heater_state"] != "on"
+
+
+@pytest.mark.asyncio
+async def test_blank_switch_names_do_not_block_idle(client, test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    await make_batch(test_db, name="blank", heater="", cooler="")
+    await chamber(test_db, clock, 10.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is True
+
+
+@pytest.mark.asyncio
+async def test_deleted_fridge_switch_that_is_now_a_heater_is_not_used(test_db, clock):
+    await make_batch(test_db, status="completed", heater=HEATER, cooler=None)
+    old = await make_batch(test_db, name="old", heater=None, cooler=HEATER)
+    old.deleted_at = clock()
+    await test_db.commit()
+    assert await tc._idle_entities(test_db) == (HEATER, None)
 
 
 # --------------------------------------------- the idle fridge stays cold
@@ -318,6 +410,14 @@ async def test_idle_takes_over_a_running_fridge_without_an_off(test_db, clock, m
         await one_loop(monkeypatch, test_db, router)
     assert router.states[COOLER] == "on"
     assert router.offs(COOLER) == []
+
+    # and idle really controls it: off at the target, on again when warm
+    clock.advance(minutes=6)
+    for temp, expected in ((3.9, "off"), (6.0, "on")):
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == expected
+        clock.advance(minutes=6)
 
 
 @pytest.mark.asyncio
@@ -359,8 +459,9 @@ async def test_idle_fridge_cycles_for_a_day(test_db, clock, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fridge_goes_off_when_idle_is_off_or_has_no_sensor(test_db, clock, monkeypatch):
-    await enable_control(test_db, **IDLE)  # idle on, but no chamber reading at all
+@pytest.mark.parametrize("idle", [True, False])
+async def test_fridge_goes_off_when_idle_is_off_or_has_no_sensor(test_db, clock, monkeypatch, idle):
+    await enable_control(test_db, **{**IDLE, "chamber_idle_enabled": idle})
     b = await make_batch(test_db, target=2.0)
     router = FakeRouter({HEATER: "off", COOLER: "off"})
     set_reading(clock, 10.0)
@@ -368,5 +469,7 @@ async def test_fridge_goes_off_when_idle_is_off_or_has_no_sensor(test_db, clock,
     assert router.states[COOLER] == "on"
     b.status = "completed"
     await test_db.commit()
+    if not idle:
+        await chamber(test_db, clock, 10.0)
     await one_loop(monkeypatch, test_db, router)
     assert router.states[COOLER] == "off"

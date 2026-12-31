@@ -1308,43 +1308,64 @@ async def _idle_entities(db) -> tuple[Optional[str], Optional[str]]:
             .order_by(*order, Batch.updated_at.desc()).limit(1)
         )).scalar_one_or_none()
 
-    return (
-        await latest(Batch.heater_entity_id, Batch.deleted_at.is_(None)),
-        await latest(Batch.cooler_entity_id, order=(Batch.deleted_at.isnot(None),)),
+    heater = await latest(Batch.heater_entity_id, Batch.deleted_at.is_(None))
+    cooler = await latest(
+        Batch.cooler_entity_id, Batch.cooler_entity_id != (heater or ""),
+        order=(Batch.deleted_at.isnot(None),),
     )
+    return heater, cooler
 
 
 async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> None:
     """Turn off every switch the controller turned on that nothing controls now (F1).
 
     A switch is ours while its control_entity_state record has on_since set. The
-    record stays open until the switch reads 'off', so a failed or ignored OFF is
-    sent again on the next pass, also after a restart. A switch that somebody
-    turns on by hand later has no open record and is left alone. Never raises:
-    a failure here must not stop temperature control.
+    record stays open and unchanged until the switch reads 'off', so a failed or
+    ignored OFF is sent again on the next pass, also after a restart. A switch that
+    somebody turns on by hand later has no open record and is left alone.
+
+    While such a switch still reads 'on', the switches in `keep` are not turned on
+    in this pass: an old heater must not run against the fridge. A switch that
+    cannot be read does not hold back the fridge. Never raises.
     """
+    hold = False
     try:
         rows = (await db.execute(
             select(ControlEntityState.entity_id).where(ControlEntityState.on_since.isnot(None))
         )).scalars().all()
         # plus records whose DB write failed
         ours = {*rows, *(e for e, ent in _entity_state.items() if ent["on_since"])}
-        keep = {e.removeprefix("ha://") for e in keep}
+        kept = {e.removeprefix("ha://") for e in keep}
         for entity in ours:
-            if entity.removeprefix("ha://") in keep:
+            if entity.removeprefix("ha://") in kept:
                 continue
-            state, _ = await _observe_entity(router, db, entity, "cooler")  # closes the record if 'off'
+            state = await _read_state(router, entity)
+            if state != "off":
+                logger.warning(f"{entity}: no batch or idle mode controls it any more, turning it off")
+                try:
+                    await router.set_state(entity, "off")
+                except Exception as e:
+                    logger.error(f"{entity}: set_state('off') raised: {e}")
+                state = await _read_state(router, entity)
             if state == "off":
-                continue
-            logger.warning(f"{entity}: no batch or idle mode controls it any more, turning it off")
-            if (
-                await _set_entity_state(router, db, entity, "switch", "off", force=True)
-                and await _read_state(router, entity) != "off"
-            ):
-                (await _entity(db, entity))["on_since"] = _now()
+                ent = await _entity(db, entity)
+                ent.update(last_switch=_now(), on_since=None, ref_temp=None, ref_at=None, ref_source=None)
                 await _persist_entity(db, entity)
+            elif state == "on":
+                logger.error(f"{entity}: still on after OFF, will try again")
+                hold = True
     except Exception as e:
         logger.error(f"Release of uncontrolled switches failed: {e}", exc_info=True)
+        hold = True
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+    if hold:
+        until = _now() + timedelta(seconds=CONTROL_INTERVAL_SECONDS / 2)
+        for entity in keep:
+            ent = await _entity(db, entity)
+            ent["fail_until"] = max(ent["fail_until"] or until, until)
 
 
 async def control_chamber_idle(
@@ -1545,6 +1566,10 @@ async def temperature_control_loop() -> None:
 
                 if not enabled:
                     await release_undriven(router, db, set())
+                    for states in (
+                        _batch_heater_states, _batch_cooler_states, _idle_heater_state, _idle_cooler_state,
+                    ):
+                        states.clear()  # else the status API keeps showing "on"
                     await _wait_or_wake(CONTROL_INTERVAL_SECONDS)
                     continue
 

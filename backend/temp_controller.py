@@ -1324,10 +1324,10 @@ def only_waiting_for_a_reading(batches) -> bool:
     is on, keeps the fridge: it must stay cold while nothing ferments (F22).
     """
     def waiting(b) -> bool:
+        if b.status != "planning":
+            return False
         age = get_device_reading_age(b.device_id)
-        return b.status == "planning" and (
-            get_device_temp(b.device_id) is None or age is None or age > _stale_limit(b.device_id)
-        )
+        return get_device_temp(b.device_id) is None or age is None or age > _stale_limit(b.device_id)
     return all(waiting(b) for b in batches)
 
 
@@ -1357,8 +1357,8 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
 
     A switch is ours while its control_entity_state record has on_since set. The
     record stays open until the switch reads 'off', so a failed or ignored OFF is
-    sent again on the next pass, also after a restart. Each OFF restarts the
-    min-cycle clock, because it can work without a readable answer. A switch that
+    sent again on the next pass, also after a restart. An OFF can work without a
+    readable answer, so that switch gets no ON for the min-cycle time. A switch that
     somebody turns on by hand later has no open record and is left alone.
 
     While such a switch last read 'on', the switches in `keep` are not turned on
@@ -1385,10 +1385,11 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
                     logger.error(f"{entity}: set_state('off') raised: {e}")
                 state = await _read_state(router, entity)
             ent = await _entity(db, entity)
-            ent["last_switch"] = _now()
             if state == "off":
-                ent.update(on_since=None, ref_temp=None, ref_at=None, ref_source=None)
-            await _persist_entity(db, entity)
+                ent.update(last_switch=_now(), on_since=None, ref_temp=None, ref_at=None, ref_source=None)
+                await _persist_entity(db, entity)
+            else:
+                ent["fail_until"] = _now() + timedelta(minutes=MIN_CYCLE_MINUTES)
             if state != "off" and "on" in (before, state):
                 logger.error(f"{entity}: still on after OFF, will try again")
                 hold = True
@@ -1619,8 +1620,15 @@ async def temperature_control_loop() -> None:
                 batches = await get_controlled_batches(db)
                 active_batch_ids = {b.id for b in batches}
                 planning_batch_ids = {b.id for b in batches if b.status == "planning"}
-                idle_enabled = await get_config_value(db, "chamber_idle_enabled")
-                if idle_enabled and only_waiting_for_a_reading(batches):
+                idle_enabled = only_waiting_for_a_reading(batches) and await get_config_value(
+                    db, "chamber_idle_enabled"
+                )
+                if idle_enabled:
+                    for b in batches:  # idle has the switches now: drop what the batch said about them
+                        _batch_heater_states.pop(b.id, None)
+                        _batch_cooler_states.pop(b.id, None)
+                        await _clear_batch_alert(db, b.id, AlertType.SENSOR_STALE)
+                        await _clear_batch_alert(db, b.id, AlertType.EQUIPMENT_CONFLICT)
                     batches = []
 
                 # Before control, so an old heater is off before a cooler starts

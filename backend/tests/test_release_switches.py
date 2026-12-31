@@ -9,12 +9,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import select
 
 from backend import temp_controller as tc
 from backend.models import (
-    Batch, ChamberReading, ControlEntityState, Device,
+    Batch, ChamberReading, ControlEntityState, Device, FermentationAlert,
 )
 from backend.routers.config import set_config_value
+from backend.services.alert_service import AlertType
 from backend.state import latest_readings
 
 T0 = datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)
@@ -89,6 +91,7 @@ def clock(monkeypatch):
 def clean_state():
     def wipe():
         tc._entity_state.clear()
+        tc._no_on_until.clear()
         tc._batch_heater_states.clear()
         tc._batch_cooler_states.clear()
         tc._batch_overrides.clear()
@@ -381,12 +384,15 @@ async def test_blank_switch_names_do_not_block_idle(client, test_db, clock, monk
 
 
 @pytest.mark.asyncio
-async def test_deleted_fridge_switch_that_is_now_a_heater_is_not_used(test_db, clock):
-    await make_batch(test_db, status="completed", heater=HEATER, cooler=None)
-    old = await make_batch(test_db, name="old", heater=None, cooler=HEATER)
+@pytest.mark.parametrize("heater, cooler", [
+    (HEATER, HEATER), (HEATER, f"ha://{HEATER}"), (f"ha://{HEATER}", HEATER),
+])
+async def test_deleted_fridge_switch_that_is_now_a_heater_is_not_used(test_db, clock, heater, cooler):
+    await make_batch(test_db, status="completed", heater=heater, cooler=None)
+    old = await make_batch(test_db, name="old", heater=None, cooler=cooler)
     old.deleted_at = clock()
     await test_db.commit()
-    assert await tc._idle_entities(test_db) == (HEATER, None)
+    assert await tc._idle_entities(test_db) == (heater, None)
 
 
 # --------------------------------------------- the idle fridge stays cold
@@ -473,3 +479,365 @@ async def test_fridge_goes_off_when_idle_is_off_or_has_no_sensor(test_db, clock,
         await chamber(test_db, clock, 10.0)
     await one_loop(monkeypatch, test_db, router)
     assert router.states[COOLER] == "off"
+
+
+# --------------------------------------------- planned batch and idle mode (F22)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [None, timedelta(hours=3)], ids=["no reading", "old reading"])
+async def test_planned_batch_without_fresh_reading_leaves_the_fridge_to_idle(
+    client, test_db, clock, monkeypatch, age
+):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, name="old", status="completed", device=None)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+
+    await make_batch(test_db, name="next", status="planning")
+    if age:
+        set_reading(clock, 21.0, age=age)
+    for temp, expected in ((9.0, "on"), (3.9, "off"), (6.0, "on")):
+        clock.advance(minutes=6)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == expected
+    status = (await client.get("/api/control/chamber-idle/status")).json()
+    assert status["active"] is True and status["cooler_state"] == "on"
+
+
+@pytest.mark.asyncio
+async def test_planned_batch_with_fresh_reading_drives_the_fridge(client, test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="planning", target=20.0)
+    router = FakeRouter({HEATER: "off", COOLER: "on"})
+    set_reading(clock, 19.0)  # wort is cold enough, chamber is warmer than idle wants
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is False
+
+
+async def stale_alerts(db):
+    return (await db.execute(select(FermentationAlert.id).where(
+        FermentationAlert.alert_type == AlertType.SENSOR_STALE, FermentationAlert.cleared_at.is_(None),
+    ))).scalars().all()
+
+
+@pytest.mark.asyncio
+async def test_planned_batch_gives_the_fridge_to_idle_and_takes_it_back(client, test_db, clock, monkeypatch):
+    """The Tilt stops while the batch chills, and comes back later."""
+    await enable_control(test_db)
+    b = await make_batch(test_db, status="planning", target=18.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 25.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+    clock.advance(hours=3)
+    await one_loop(monkeypatch, test_db, router)  # idle off: fridge off and alert
+    assert router.states[COOLER] == "off" and len(await stale_alerts(test_db)) == 1
+
+    tc._batch_overrides[b.id] = {}
+    tc._pitch_ready_sent[b.id] = True
+    await enable_control(test_db, **IDLE)
+    clock.advance(minutes=6)
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+    assert await stale_alerts(test_db) == []
+    assert b.id in tc._batch_overrides and tc._pitch_ready_sent[b.id]
+    assert (await client.get(f"/api/control/batch/{b.id}/status")).json()["cooler_state"] is None
+
+    clock.advance(minutes=6)
+    set_reading(clock, 17.0)  # colder than the batch wants, chamber warmer than idle wants
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+
+
+@pytest.mark.asyncio
+async def test_fridge_keeps_running_when_the_tilt_of_a_planned_batch_stops(test_db, clock, monkeypatch):
+    """Idle stays on all the time. The conflict alert goes away at the hand-over."""
+    await enable_control(test_db, **IDLE)
+    b = await make_batch(test_db, status="planning", target=18.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 25.0)
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+    await tc._raise_alert(test_db, b, AlertType.EQUIPMENT_CONFLICT, "old conflict")
+    clock.advance(hours=3)
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on" and router.offs(COOLER) == []
+    assert (await test_db.execute(select(FermentationAlert.id).where(
+        FermentationAlert.cleared_at.is_(None)))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chamber_age", [None, timedelta(hours=3)], ids=["no chamber", "old chamber"])
+async def test_planned_batch_keeps_its_safety_rule_when_idle_cannot_see_the_chamber(
+    client, test_db, clock, monkeypatch, chamber_age
+):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="planning")
+    if chamber_age:
+        await chamber(test_db, clock, 10.0)
+        clock.advance(hours=3)
+    router = FakeRouter({HEATER: "off", COOLER: "on"})
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off" and len(await stale_alerts(test_db)) == 1
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("statuses", [("planning", "fermenting"), ("fermenting", "planning")])
+async def test_fermenting_batch_next_to_a_waiting_one_is_not_handed_to_idle(
+    client, test_db, clock, monkeypatch, statuses
+):
+    await enable_control(test_db, **IDLE)
+    for status in statuses:
+        await make_batch(
+            test_db, name=status, status=status, device=status, target=2.0,
+            heater=None, cooler=COOLER if status == "fermenting" else "switch.other_fridge",
+        )
+    set_reading(clock, 2.0, device="fermenting")  # at its target; idle would cool at 10 C
+    await chamber(test_db, clock, 10.0)
+    router = FakeRouter({COOLER: "off", "switch.other_fridge": "off"})
+    await one_loop(monkeypatch, test_db, router)
+    assert "on" not in router.states.values()
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is False
+
+
+@pytest.mark.asyncio
+async def test_failed_release_does_not_block_a_later_off(test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    _, router = await heating_batch(test_db, clock, monkeypatch)
+    clock.advance(minutes=10)
+    await enable_control(test_db, temp_control_enabled=False)
+    router.fail.add((HEATER, "off"))
+    router.get_seq[HEATER] = ["on", None]
+    await one_loop(monkeypatch, test_db, router)
+
+    router.fail.clear()
+    clock.advance(minutes=1)
+    await enable_control(test_db)
+    set_reading(clock, 25.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "off"
+
+
+@pytest.mark.asyncio
+async def test_failed_load_does_not_lose_the_open_record(test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.status = "completed"
+    await test_db.commit()
+    row = await test_db.get(ControlEntityState, HEATER)
+    started = row.on_since
+    row.locked_until = locked = (clock() + timedelta(minutes=30)).replace(tzinfo=None)
+    await test_db.commit()
+    tc._entity_state.clear()  # restart
+    router.ignore.add((HEATER, "off"))
+    real = test_db.get
+
+    async def broken(model, *a, **kw):
+        if model is ControlEntityState:
+            raise RuntimeError("database is locked")
+        return await real(model, *a, **kw)
+    monkeypatch.setattr(test_db, "get", broken)
+    await one_loop(monkeypatch, test_db, router)
+    monkeypatch.setattr(test_db, "get", real)
+    assert await on_since(test_db, HEATER) == started
+
+    b.status = "fermenting"  # control resumes on the running heater
+    await test_db.commit()
+    set_reading(clock, 15.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert await on_since(test_db, HEATER) == started
+
+    router.ignore.clear()
+    b.status = "completed"
+    await test_db.commit()
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "off"
+    row = await test_db.get(ControlEntityState, HEATER, populate_existing=True)
+    assert row.on_since is None and row.locked_until.replace(tzinfo=None) == locked
+
+
+@pytest.mark.asyncio
+async def test_idle_heater_stops_at_target_when_the_fridge_plug_is_offline(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await chamber(test_db, clock, 2.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "on"
+    router.raise_get.add(COOLER)
+    for temp, expected in ((3.9, "on"), (4.0, "off")):
+        clock.advance(minutes=6)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[HEATER] == expected
+
+
+@pytest.mark.asyncio
+async def test_hold_works_when_the_whole_database_read_fails(test_db, clock, monkeypatch):
+    """The record query and the record load both fail during the release only."""
+    await enable_control(test_db, **IDLE)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.deleted_at = clock()
+    await test_db.commit()
+    await chamber(test_db, clock, 10.0)
+    tc._entity_state.clear()  # restart
+    real, release = test_db.execute, tc.release_undriven
+
+    async def broken(*a, **kw):
+        raise RuntimeError("database is locked")
+
+    async def release_with_broken_db(*a):
+        with monkeypatch.context() as m:
+            m.setattr(test_db, "execute", broken)
+            m.setattr(test_db, "get", broken)
+            await release(*a)
+    monkeypatch.setattr(tc, "release_undriven", release_with_broken_db)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[HEATER] == "on" and router.states[COOLER] == "off"
+
+
+@pytest.mark.asyncio
+async def test_idle_fridge_stops_at_target_when_the_heater_plug_is_offline(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+    router.raise_get.add(HEATER)
+    for temp, expected in ((4.5, "on"), (3.9, "off")):
+        clock.advance(minutes=6)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == expected
+
+
+@pytest.mark.asyncio
+async def test_planned_batch_without_reading_and_idle_off_still_turns_the_fridge_off(test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    await make_batch(test_db, status="planning")
+    await chamber(test_db, clock, 10.0)
+    router = FakeRouter({HEATER: "off", COOLER: "on"})
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off" and len(await stale_alerts(test_db)) == 1
+
+
+@pytest.mark.asyncio
+async def test_fermenting_batch_with_old_reading_is_not_handed_to_idle(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db)
+    router = FakeRouter({HEATER: "off", COOLER: "on"})
+    set_reading(clock, 25.0, age=timedelta(hours=3))
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+
+
+# --------------------------------------------- leftovers of F1
+
+@pytest.mark.asyncio
+async def test_fridge_waits_five_minutes_when_the_off_answer_was_lost(test_db, clock, monkeypatch):
+    await enable_control(test_db)
+    b = await make_batch(test_db, target=2.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    b.status = "completed"
+    await test_db.commit()
+    clock.advance(minutes=10)
+    router.get_seq[COOLER] = ["on", None]
+    await one_loop(monkeypatch, test_db, router)
+    assert router.offs(COOLER) and await on_since(test_db, COOLER) is not None
+
+    await enable_control(test_db, **IDLE)
+    for minutes, expected in ((1, "off"), (3, "off"), (1, "on")):
+        clock.advance(minutes=minutes)
+        await chamber(test_db, clock, 10.0)
+        await one_loop(monkeypatch, test_db, router)
+        assert router.states[COOLER] == expected
+
+
+@pytest.mark.asyncio
+async def test_old_heater_that_read_on_before_a_lost_answer_holds_the_fridge(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    b, router = await heating_batch(test_db, clock, monkeypatch)
+    b.deleted_at = clock()
+    await test_db.commit()
+    await chamber(test_db, clock, 10.0)
+    router.fail.add((HEATER, "off"))
+    router.get_seq[HEATER] = ["on", None]
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+
+
+@pytest.mark.asyncio
+async def test_failed_record_query_holds_the_fridge_for_one_pass_only(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    await chamber(test_db, clock, 10.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    real = test_db.execute
+
+    async def broken(stmt, *a, **kw):
+        if "control_entity_state.on_since IS NOT NULL" in str(stmt):
+            raise RuntimeError("database is locked")
+        return await real(stmt, *a, **kw)
+    monkeypatch.setattr(test_db, "execute", broken)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off"
+
+    monkeypatch.setattr(test_db, "execute", real)
+    clock.advance(minutes=1)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh, waiting", [
+    ((), True), (("a",), False), (("b",), False), (("a", "b"), False),
+])
+async def test_all_planned_batches_must_wait_for_a_reading(clock, fresh, waiting):
+    for device in fresh:
+        set_reading(clock, 20.0, device=device)
+    batches = [tc.SimpleNamespace(status="planning", device_id=d) for d in ("a", "b")]
+    assert tc.all_waiting_for_a_reading(batches) is waiting
+
+
+@pytest.mark.asyncio
+async def test_reading_near_its_age_limit_cannot_run_out_in_the_middle_of_a_pass(test_db, clock, monkeypatch):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="planning", target=18.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    set_reading(clock, 25.0)
+    await chamber(test_db, clock, 10.0)
+    await one_loop(monkeypatch, test_db, router)
+    clock.advance(minutes=tc.SENSOR_STALE_MINUTES, seconds=-1)
+    await chamber(test_db, clock, 10.0)
+    release = tc.release_undriven
+
+    async def slow(*a):
+        await release(*a)
+        clock.advance(seconds=2)
+    monkeypatch.setattr(tc, "release_undriven", slow)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "on" and router.offs(COOLER) == []
+
+
+@pytest.mark.asyncio
+async def test_idle_status_with_a_heater_only_planned_batch_and_with_ha_off(client, test_db, clock):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="planning", cooler=None)
+    set_reading(clock, 20.0)
+    await chamber(test_db, clock, 10.0)
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is True
+    await enable_control(test_db, ha_enabled=False)
+    assert (await client.get("/api/control/chamber-idle/status")).json()["active"] is False

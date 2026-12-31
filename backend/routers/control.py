@@ -14,6 +14,11 @@ from ..models import Batch, ControlEvent, ControlEventResponse
 from ..temp_controller import (
     get_control_status,
     get_batch_control_status,
+    get_controlled_batches,
+    all_waiting_for_a_reading,
+    get_latest_chamber_reading,
+    _chamber_fresh,
+    HANDOVER_MARGIN,
     controller_running,
     get_rest_rule_status,
     set_manual_override,
@@ -259,27 +264,20 @@ async def get_chamber_idle_status_endpoint(db: AsyncSession = Depends(get_db)):
     from ..temp_controller import get_latest_chamber_temp
 
     idle_enabled = await get_config_value(db, "chamber_idle_enabled") or False
-    temp_control_enabled = await get_config_value(db, "temp_control_enabled") or False
     idle_target = await get_config_value(db, "chamber_idle_target") or 15.0
     idle_hysteresis = await get_config_value(db, "chamber_idle_hysteresis") or 2.0
 
     # Check if any batches are being controlled (idle only active if none)
-    from ..models import Batch
-    result = await db.execute(
-        select(Batch.id).where(
-            Batch.deleted_at.is_(None),
-            Batch.device_id.isnot(None),
-            Batch.temp_target.isnot(None),
-            Batch.status.in_(["fermenting", "conditioning", "planning"]),
-            (Batch.heater_entity_id != "") | (Batch.cooler_entity_id != ""),
-        ).limit(1)
+    batches = await get_controlled_batches(db)
+    has_active_batches = bool(batches) and not (
+        all_waiting_for_a_reading(batches)
+        and _chamber_fresh((await get_latest_chamber_reading(db))[1], HANDOVER_MARGIN)
     )
-    has_active_batches = result.scalar_one_or_none() is not None
 
     idle_status = get_chamber_idle_status()
     chamber_temp = await get_latest_chamber_temp(db)
 
-    is_active = idle_enabled and temp_control_enabled and not has_active_batches
+    is_active = idle_enabled and await controller_running(db) and not has_active_batches
 
     return ChamberIdleStatusResponse(
         enabled=idle_enabled,

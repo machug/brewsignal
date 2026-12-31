@@ -87,6 +87,10 @@ def _now() -> datetime:
 # {entity_id: {"last_switch", "on_since", "locked_until", "fail_until"}}
 _entity_state: dict[str, dict] = {}
 
+# Set by release_undriven: no ON for this switch (name without ha://) before this time.
+# Apart from the records above, so that a failed DB load or save cannot lose it.
+_no_on_until: dict[str, datetime] = {}
+
 # Track per-batch heater states to avoid redundant API calls
 # Keys are batch_id, values are {"state": "on"/"off", "last_change": datetime}
 _batch_heater_states: dict[int, dict] = {}
@@ -408,6 +412,9 @@ async def _set_entity_state(
             return False
 
     if state == "on":
+        if now < _no_on_until.get(entity_id.removeprefix("ha://"), now):
+            logger.warning(f"{entity_id}: not turning on yet - see release_undriven")
+            return False
         if ent["locked_until"] is not None and now < ent["locked_until"]:
             logger.warning(f"{entity_id}: refusing 'on' - max-on lockout until {ent['locked_until'].isoformat()}")
             return False
@@ -1296,6 +1303,57 @@ async def get_latest_chamber_reading(db) -> tuple[Optional[float], Optional[date
     return (row[0], _utc(row[1])) if row else (None, None)
 
 
+async def get_controlled_batches(db) -> list[SimpleNamespace]:
+    """Batches with a target, a device and a switch that the loop can drive.
+
+    Fermenting/conditioning: heater or cooler. Planning: cooler only (pre-pitch
+    chilling). Copied: a rollback during the control pass would expire ORM rows.
+    """
+    result = await db.execute(
+        select(Batch).where(
+            Batch.deleted_at.is_(None),
+            Batch.device_id.isnot(None),
+            Batch.temp_target.isnot(None),
+            (
+                Batch.status.in_(["fermenting", "conditioning"])
+                & ((Batch.heater_entity_id != "") | (Batch.cooler_entity_id != ""))
+            )
+            | ((Batch.status == "planning") & (Batch.cooler_entity_id != "")),
+        )
+    )
+    return [SimpleNamespace(**{f: getattr(b, f) for f in _BATCH_FIELDS}) for b in result.scalars()]
+
+
+# A reading this close to its age limit counts as too old for the hand-over between
+# batch and idle control, so that it cannot run out in the middle of a pass.
+HANDOVER_MARGIN = timedelta(minutes=1)
+
+
+def _chamber_fresh(ts: Optional[datetime], margin: timedelta = timedelta(0)) -> bool:
+    return ts is not None and (
+        timedelta(minutes=-5) <= _now() - ts <= timedelta(minutes=SENSOR_STALE_MINUTES) - margin
+    )
+
+
+def all_waiting_for_a_reading(batches) -> bool:
+    """True when every batch is still planned and its device has no fresh reading.
+
+    Batch control can only turn the fridge off then, so chamber idle mode, if it is
+    on and has a fresh chamber reading, keeps the fridge: it must stay cold while
+    nothing ferments (F22).
+    """
+    def waiting(b) -> bool:
+        if b.status != "planning":
+            return False
+        age = get_device_reading_age(b.device_id)
+        return (
+            age is None
+            or age > _stale_limit(b.device_id) - HANDOVER_MARGIN
+            or get_device_temp(b.device_id) is None
+        )
+    return all(waiting(b) for b in batches)
+
+
 async def _idle_entities(db) -> tuple[Optional[str], Optional[str]]:
     """(heater, cooler) for idle mode, each from the most recent batch that had one.
 
@@ -1309,8 +1367,9 @@ async def _idle_entities(db) -> tuple[Optional[str], Optional[str]]:
         )).scalar_one_or_none()
 
     heater = await latest(Batch.heater_entity_id, Batch.deleted_at.is_(None))
+    bare = (heater or "").removeprefix("ha://")
     cooler = await latest(
-        Batch.cooler_entity_id, Batch.cooler_entity_id != (heater or ""),
+        Batch.cooler_entity_id, Batch.cooler_entity_id.notin_((bare, f"ha://{bare}")),
         order=(Batch.deleted_at.isnot(None),),
     )
     return heater, cooler
@@ -1320,11 +1379,12 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
     """Turn off every switch the controller turned on that nothing controls now (F1).
 
     A switch is ours while its control_entity_state record has on_since set. The
-    record stays open and unchanged until the switch reads 'off', so a failed or
-    ignored OFF is sent again on the next pass, also after a restart. A switch that
+    record stays open until the switch reads 'off', so a failed or ignored OFF is
+    sent again on the next pass, also after a restart. An OFF can work without a
+    readable answer, so that switch gets no ON for the min-cycle time. A switch that
     somebody turns on by hand later has no open record and is left alone.
 
-    While such a switch still reads 'on', the switches in `keep` are not turned on
+    While such a switch last read 'on', the switches in `keep` are not turned on
     in this pass: an old heater must not run against the fridge. A switch that
     cannot be read does not hold back the fridge. Never raises.
     """
@@ -1339,7 +1399,7 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
         for entity in ours:
             if entity.removeprefix("ha://") in kept:
                 continue
-            state = await _read_state(router, entity)
+            before = state = await _read_state(router, entity)
             if state != "off":
                 logger.warning(f"{entity}: no batch or idle mode controls it any more, turning it off")
                 try:
@@ -1351,7 +1411,9 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
                 ent = await _entity(db, entity)
                 ent.update(last_switch=_now(), on_since=None, ref_temp=None, ref_at=None, ref_source=None)
                 await _persist_entity(db, entity)
-            elif state == "on":
+            else:
+                _no_on_until[entity.removeprefix("ha://")] = _now() + timedelta(minutes=MIN_CYCLE_MINUTES)
+            if state != "off" and "on" in (before, state):
                 logger.error(f"{entity}: still on after OFF, will try again")
                 hold = True
     except Exception as e:
@@ -1364,8 +1426,8 @@ async def release_undriven(router: DeviceControlRouter, db, keep: set[str]) -> N
     if hold:
         until = _now() + timedelta(seconds=CONTROL_INTERVAL_SECONDS / 2)
         for entity in keep:
-            ent = await _entity(db, entity)
-            ent["fail_until"] = max(ent["fail_until"] or until, until)
+            name = entity.removeprefix("ha://")
+            _no_on_until[name] = max(_no_on_until.get(name, until), until)
 
 
 async def control_chamber_idle(
@@ -1413,9 +1475,8 @@ async def control_chamber_idle(
         return success
 
     # Stale chamber sensor: both off, no further action
-    age = None if chamber_ts is None else _now() - chamber_ts
-    if age is None or age > timedelta(minutes=SENSOR_STALE_MINUTES) or age < timedelta(minutes=-5):
-        logger.warning(f"Chamber idle: chamber reading is stale ({age}); heater and cooler forced OFF")
+    if not _chamber_fresh(chamber_ts):
+        logger.warning(f"Chamber idle: chamber reading is stale ({chamber_ts}); heater and cooler forced OFF")
         for kind, entity in (("heater", heater_entity), ("cooler", cooler_entity)):
             if entity and await _read_state(router, entity) != "off":
                 await _idle_set(kind, entity, "off", force=True)
@@ -1425,6 +1486,7 @@ async def control_chamber_idle(
     # configured entity before any early return.
     tripped = False
     unavailable = False
+    reads_on = set()
     for kind, entity, states in (
         ("heater", heater_entity, _idle_heater_state),
         ("cooler", cooler_entity, _idle_cooler_state),
@@ -1439,6 +1501,8 @@ async def control_chamber_idle(
         if states.get("state") != actual:
             logger.debug(f"Chamber idle: Syncing {kind} cache: {states.get('state')} -> {actual}")
         states["state"] = actual
+        if actual == "on":
+            reads_on.add(kind)
         if exceeded:
             tripped = True
             logger.error(_trip_message("Chamber idle", kind, entity, exceeded))
@@ -1446,7 +1510,13 @@ async def control_chamber_idle(
             await _idle_set(kind, entity, "off", force=True)
 
     # An unavailable device may still be physically on, so with the opposite
-    # state unconfirmed nothing is turned on (same as batch control).
+    # state unconfirmed nothing is turned on (same as batch control). A device
+    # that reads 'on' is still turned off at the target.
+    if unavailable and not tripped:
+        if "heater" in reads_on and chamber_temp >= round(target_temp, 1):
+            await _idle_set("heater", heater_entity, "off")
+        if "cooler" in reads_on and chamber_temp <= round(target_temp, 1):
+            await _idle_set("cooler", cooler_entity, "off")
     if tripped or unavailable:
         return
 
@@ -1578,29 +1648,21 @@ async def temperature_control_loop() -> None:
                 global_hysteresis = await get_config_value(db, "temp_hysteresis") or 1.0
                 ambient_temp = await get_latest_ambient_temp(db)
 
-                # Get all active batches with heater OR cooler entities configured
-                # Include "planning" batches with cooler for pre-pitch chilling
-                result = await db.execute(
-                    select(Batch).where(
-                        Batch.deleted_at.is_(None),  # Exclude soft-deleted
-                        Batch.device_id.isnot(None),
-                        Batch.temp_target.isnot(None),  # Must have target temp set
-                        (
-                            # Fermenting/conditioning: heater or cooler
-                            (Batch.status.in_(["fermenting", "conditioning"]) &
-                             ((Batch.heater_entity_id != "") | (Batch.cooler_entity_id != "")))
-                            |
-                            # Planning: cooler only (for pre-pitch chilling)
-                            (Batch.status == "planning") & (Batch.cooler_entity_id != "")
-                        ),
-                    )
+                batches = await get_controlled_batches(db)
+                active_batch_ids = {b.id for b in batches}
+                planning_batch_ids = {b.id for b in batches if b.status == "planning"}
+                idle_enabled = all_waiting_for_a_reading(batches) and await get_config_value(
+                    db, "chamber_idle_enabled"
                 )
-                # Copied: a rollback during the release below would expire ORM rows
-                batches = [
-                    SimpleNamespace(**{f: getattr(b, f) for f in _BATCH_FIELDS})
-                    for b in result.scalars()
-                ]
-                idle_enabled = not batches and await get_config_value(db, "chamber_idle_enabled")
+                if idle_enabled and batches:
+                    idle_enabled = _chamber_fresh((await get_latest_chamber_reading(db))[1], HANDOVER_MARGIN)
+                if idle_enabled:
+                    for b in batches:  # idle has the switches now: drop what the batch said about them
+                        _batch_heater_states.pop(b.id, None)
+                        _batch_cooler_states.pop(b.id, None)
+                        await _clear_batch_alert(db, b.id, AlertType.SENSOR_STALE)
+                        await _clear_batch_alert(db, b.id, AlertType.EQUIPMENT_CONFLICT)
+                    batches = []
 
                 # Before control, so an old heater is off before a cooler starts
                 if batches:
@@ -1633,9 +1695,6 @@ async def temperature_control_loop() -> None:
                         _idle_cooler_state.clear()
 
                 # Cleanup old batch entries from in-memory state dictionaries
-                active_batch_ids = {b.id for b in batches}
-                planning_batch_ids = {b.id for b in batches if b.status == "planning"}
-
                 for batch_id in list(_batch_heater_states.keys()):
                     if batch_id not in active_batch_ids:
                         logger.debug(f"Cleaning up heater state for inactive batch {batch_id}")

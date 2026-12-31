@@ -14,9 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The idle fridge stops at its target also when the heater plug is offline** - Chamber idle mode did nothing while one of the two switches could not be read, so a running fridge kept cooling below the target.
 - **An offline or overridden plug no longer keeps the other one running** (F7) - While a batch cooled and its heater plug went offline, or the heater had a manual setting, the fridge did not stop at the target and could freeze the beer. It now stops at the target, and so does a heater when the fridge plug is offline or has a manual setting.
 - **The idle fridge starts also when the heater plug is offline** (F7) - Chamber idle mode starts the fridge, and sends the heater an OFF if it was on. A heater still does not start while the fridge plug is offline.
-- **BrewSignal checks that a switch is really off** (F8) - Home Assistant answers OK also when the plug ignores the command, so the heater could start while the fridge still ran. BrewSignal now reads the plug after each OFF. If it is not off, the other device does not start and the OFF is sent again. After an OFF without a clear answer, that switch waits 5 minutes before it can start again.
-- **Heater and fridge do not stay on together** (F8) - When both run, for example after one was turned on by hand in Home Assistant, BrewSignal turns off the one that is not needed.
-- **`switch.x` and `ha://switch.x` are the same switch** (F8) - Two batches that used the two spellings of one switch were not seen as a conflict, and the 5 minute wait was counted apart.
+- **BrewSignal checks that a switch is really off** (F8) - Home Assistant answers OK also when the plug ignores the command, so the heater could start while the fridge still ran. BrewSignal now reads the plug after each OFF. If the plug still reads on, the other device does not start and the OFF is sent again. After an OFF without a clear answer, that switch waits 5 minutes before it can start again.
+- **BrewSignal stops one device when heater and fridge both run** (F8) - For example after one was turned on by hand in Home Assistant. It keeps the one that the temperature or a manual setting needs. At the target both go off.
 
 ## [3.0.1] - 2026-12-07
 

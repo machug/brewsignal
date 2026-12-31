@@ -1138,10 +1138,49 @@ async def test_heater_waits_until_an_ignored_fridge_off_works(test_db, clock, mo
 
 
 @pytest.mark.asyncio
-async def test_plug_that_reports_late_counts_as_off(test_db, clock):
+@pytest.mark.parametrize("reads, ok", [
+    (["on", "on", "off"], True), (["on", "on", "on"], False), ([None], False), (["on", None], False),
+])
+async def test_off_counts_only_when_the_plug_reads_off(test_db, clock, reads, ok):
     router = FakeRouter({COOLER: "on"})
-    router.get_seq[COOLER] = ["on", "on"]
+    router.get_seq[COOLER] = list(reads)
+    assert await tc._set_entity_state(router, test_db, COOLER, "cooler", "off") is ok
+    assert router.get_seq[COOLER] == []
+    # it still reads on: the record is open, so release_undriven can send the OFF again
+    assert (await on_since(test_db, COOLER) is not None) is ("on" in reads and not ok)
+
+
+@pytest.mark.asyncio
+async def test_off_with_a_lost_answer_counts_when_the_plug_reads_off(test_db, clock):
+    router = FakeRouter({COOLER: "off"})
+    router.raise_on.add((COOLER, "off"))
     assert await tc._set_entity_state(router, test_db, COOLER, "cooler", "off") is True
+
+
+@pytest.mark.asyncio
+async def test_slow_plug_cannot_hold_up_the_next_command(test_db, clock, monkeypatch):
+    monkeypatch.setattr(tc, "READBACK_TIMEOUT_SECONDS", 0.05)
+    router = FakeRouter({COOLER: "on"})
+
+    async def slow(entity):
+        await tc.asyncio.sleep(5)
+        return "off"
+    monkeypatch.setattr(router, "get_state", slow)
+    async with tc.asyncio.timeout(2):
+        assert await tc._set_entity_state(router, test_db, COOLER, "cooler", "off") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads, fridge", [([None, "on", None], "off"), (["on", "on", "off"], "on")])
+async def test_released_heater_that_read_on_holds_back_the_fridge(test_db, clock, monkeypatch, reads, fridge):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed", heater=None)
+    await chamber(test_db, clock, 10.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    router.get_seq[HEATER] = list(reads)
+    (await tc._entity(test_db, HEATER))["on_since"] = clock()
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == fridge
 
 
 @pytest.mark.asyncio
@@ -1167,6 +1206,49 @@ async def test_on_without_an_answer(test_db, clock):
     router.raise_get.add(COOLER)
     assert await tc._set_entity_state(router, test_db, COOLER, "cooler", "on") is False
     assert await on_since(test_db, COOLER) is not None
+    clock.advance(minutes=1)  # it may have started now, so it runs for 5 minutes
+    assert await tc._set_entity_state(router, test_db, COOLER, "cooler", "off") is False
+    assert router.offs(COOLER) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["batch", "idle"])
+@pytest.mark.parametrize("device, start, past", [(COOLER, 25.0, 1.0), (HEATER, 1.0, 25.0)])
+async def test_unreadable_device_gets_off_past_the_target(test_db, clock, monkeypatch, mode, device, start, past):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="fermenting" if mode == "batch" else "completed", target=20.0)
+    router = FakeRouter({HEATER: "off", COOLER: "off"})
+    router.ignore.add((device, "off"))
+
+    async def at(temp):
+        set_reading(clock, temp)
+        await chamber(test_db, clock, temp)
+        await one_loop(monkeypatch, test_db, router)
+        clock.advance(minutes=6)
+    await at(start)
+    assert router.states[device] == "on"
+    router.raise_get.add(device)
+    await at(past)
+    await at(past)
+    assert len(router.offs(device)) == 2
+    router.raise_get.clear()
+    router.ignore.clear()
+    await at(past)
+    assert router.states[device] == "off"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads", [[None], [None, "on", None]])
+async def test_idle_fridge_waits_for_an_offline_heater_that_then_reads_on(test_db, clock, monkeypatch, reads):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="completed")
+    router = FakeRouter({HEATER: "on", COOLER: "off"})
+    router.ignore.add((HEATER, "off"))
+    (await tc._entity(test_db, HEATER))["on_since"] = clock()
+    router.get_seq[HEATER] = list(reads)
+    await chamber(test_db, clock, 6.0)
+    await one_loop(monkeypatch, test_db, router)
+    assert router.states[COOLER] == "off" and len(router.offs(HEATER)) == 1
 
 
 @pytest.mark.asyncio
@@ -1176,6 +1258,7 @@ async def test_on_without_an_answer(test_db, clock):
     (19.0, None, ("off", "off")),
     (19.5, "heater", ("on", "off")),
     (18.5, "cooler", ("off", "on")),
+    (18.5, "heater off", ("off", "off")),
 ])
 async def test_batch_with_both_running_keeps_only_the_needed_one(
     test_db, clock, monkeypatch, temp, override, expected
@@ -1184,7 +1267,10 @@ async def test_batch_with_both_running_keeps_only_the_needed_one(
     b = await make_batch(test_db, target=19.0)
     router = FakeRouter({HEATER: "on", COOLER: "on"})
     if override:
-        tc._batch_overrides[b.id] = {override: {"state": "on", "until": None}}
+        kind, _, state = override.partition(" ")
+        tc._batch_overrides[b.id] = {kind: {"state": state or "on", "until": None}}
+    for entity in (HEATER, COOLER):  # inside the 5 min wait
+        (await tc._entity(test_db, entity))["last_switch"] = clock()
     set_reading(clock, temp)
     await one_loop(monkeypatch, test_db, router)
     assert (router.states[HEATER], router.states[COOLER]) == expected
@@ -1198,41 +1284,23 @@ async def test_idle_with_both_running_keeps_only_the_needed_one(test_db, clock, 
     await enable_control(test_db, **IDLE)
     await make_batch(test_db, status="completed")
     router = FakeRouter({HEATER: "on", COOLER: "on"})
+    for entity in (HEATER, COOLER):  # inside the 5 min wait
+        (await tc._entity(test_db, entity))["last_switch"] = clock()
     await chamber(test_db, clock, temp)
     await one_loop(monkeypatch, test_db, router)
     assert (router.states[HEATER], router.states[COOLER]) == expected
 
 
 @pytest.mark.asyncio
-async def test_name_with_and_without_ha_is_one_switch(test_db, clock):
-    router = FakeRouter({HEATER: "off", COOLER: "off"})
-    assert await tc._set_entity_state(router, test_db, f"ha://{COOLER}", "cooler", "on") is True
-    assert await on_since(test_db, COOLER) is not None
-    assert await tc._set_entity_state(router, test_db, COOLER, "cooler", "off") is False  # min-cycle
-
-    a = tc.SimpleNamespace(id=1, name="a", status="fermenting", device_id="a",
-                           heater_entity_id=HEATER, cooler_entity_id=None)
-    b = tc.SimpleNamespace(id=2, name="b", status="fermenting", device_id="b",
-                           heater_entity_id=f"ha://{HEATER}", cooler_entity_id=None)
-    assert set(tc.find_equipment_conflicts([a, b])) == {1, 2}
-    assert tc._driven_roles(a) == tc._driven_roles(b)
-
-
-@pytest.mark.asyncio
-async def test_manual_on_finds_the_opposite_under_the_other_name(test_db, clock):
-    await make_batch(test_db, heater=f"ha://{HEATER}")
-    router = FakeRouter({HEATER: "off", COOLER: "on"})
-    ok, _ = await tc.manual_switch(router, test_db, HEATER, "heater", "on")
-    assert ok and (router.states[HEATER], router.states[COOLER]) == ("on", "off")
-
-
-def test_migration_renames_records_with_ha():
-    from sqlalchemy import create_engine, text
-    from backend.database import _migrate_add_control_progress_columns
-    with create_engine("sqlite://").begin() as conn:
-        conn.execute(text("CREATE TABLE control_entity_state (entity_id TEXT PRIMARY KEY, on_since DATETIME)"))
-        conn.execute(text("INSERT INTO control_entity_state (entity_id) VALUES ('ha://a'), ('ha://b'), ('b'), ('shelly://c/0')"))
-        for _ in range(2):
-            _migrate_add_control_progress_columns(conn)
-            rows = conn.execute(text("SELECT entity_id FROM control_entity_state ORDER BY 1")).scalars().all()
-            assert rows == ["a", "b", "shelly://c/0"]
+@pytest.mark.parametrize("mode", ["batch", "idle"])
+async def test_stuck_heater_gets_one_off_per_pass_and_the_fridge_keeps_running(test_db, clock, monkeypatch, mode):
+    await enable_control(test_db, **IDLE)
+    await make_batch(test_db, status="fermenting" if mode == "batch" else "completed", target=4.0)
+    router = FakeRouter({HEATER: "on", COOLER: "on"})
+    router.ignore.add((HEATER, "off"))
+    for n in (1, 2):
+        set_reading(clock, 6.0)
+        await chamber(test_db, clock, 6.0)
+        await one_loop(monkeypatch, test_db, router)
+        assert len(router.offs(HEATER)) == n and router.states[COOLER] == "on"
+        clock.advance(minutes=1)
